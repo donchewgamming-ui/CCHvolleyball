@@ -579,7 +579,30 @@ document.addEventListener('visibilitychange', ()=>{
   const typing = ['INPUT','SELECT','TEXTAREA'].includes(document.activeElement?.tagName);
   if(!document.hidden && me && !typing) act(()=>{});
 });
-if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js');
+/* ---------- app updates ----------
+   The service worker always fetches fresh files, so new uploads show up automatically.
+   APP_VERSION is shown at the bottom of the page and names the offline cache:
+   change it when you upload a new version (e.g. 2026-12-29.1) to clear old offline copies. */
+const APP_VERSION = '2026-12-28.1';
+if ('serviceWorker' in navigator){
+  let reloading = false;
+  const hadController = !!navigator.serviceWorker.controller;
+  // a new service worker took over -> reload once so the new files are used
+  navigator.serviceWorker.addEventListener('controllerchange', ()=>{
+    if (!hadController || reloading) return;
+    const typing = ['INPUT','SELECT','TEXTAREA'].includes(document.activeElement?.tagName);
+    if (typing) return;                       // don't interrupt someone filling in a form
+    reloading = true; location.reload();
+  });
+  navigator.serviceWorker.register('sw.js?v='+encodeURIComponent(APP_VERSION), { updateViaCache:'none' })
+    .then(reg=>{
+      // check for a new version whenever the app is opened again, and every 30 minutes
+      document.addEventListener('visibilitychange', ()=>{ if(!document.hidden) reg.update().catch(()=>{}); });
+      setInterval(()=>reg.update().catch(()=>{}), 30*60*1000);
+    }).catch(()=>{});
+}
+document.body.insertAdjacentHTML('beforeend',
+  `<p class="muted" style="text-align:center;margin:8px 0 16px">Version ${APP_VERSION}</p>`);
 </script>
 </body>
 </html>
