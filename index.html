@@ -100,7 +100,7 @@ async function loadMe(){
 function mapMember(r){
   return { id:r.id, name:r.name, phone:r.phone||'', role:r.role, plate:r.plate||'', paynow:r.paynow||'',
            friendOf:r.friend_of||'', payRequired:r.pay_required??false, pwDefault:r.pw_default??false,
-           netPref:r.net_pref||'Either' };
+           netPref:r.net_pref||'Either', addedBy:r.added_by||null, createdAt:r.created_at||'' };
 }
 async function refresh(){
   await loadMe();
@@ -652,7 +652,7 @@ function paymentsView(){
 
 /* ---------- members (admin only) ---------- */
 let editing=null;
-function membersView(){
+function memberForm(){
   const m = editing ? db.members.find(x=>x.id===editing) : {};
   let h = `<div class="card"><h2>${editing?'Edit member':'Add member'}</h2>
     <label>Display name *</label><input id="mn" value="${esc(m.name)}">
@@ -665,27 +665,114 @@ function membersView(){
     <div class="chk"><input id="mpr" type="checkbox" ${(editing ? m.payRequired : true)?'checked':''}> Payment required for each game</div>
     <p class="muted" style="margin-top:-4px">Changing this affects upcoming games only. Past games keep their payment status.</p>
     <div class="row"><button onclick="saveMember()">${editing?'Save':'Add member'}</button>
-    ${editing?`<button class="sec" onclick="editing=null;render()">Cancel</button>`:''}</div></div>`;
-  h += `<div class="card"><h2>Share app link</h2>
-    <p class="muted" style="word-break:break-all">${esc(appLink())}</p>
-    <div class="row"><button onclick="shareInvite()">Share link</button>
-    <button class="sec" onclick="copyText(appLink())">Copy link</button></div>
-    <p class="muted">Use <b>Invite</b> next to a member to also send their username and first password.</p></div>`;
-  h += `<div class="card"><h2>Members (${db.members.length})</h2>`;
-  ROLES.forEach(r=>{
-    const list=db.members.filter(x=>x.role===r);
-    if(!list.length) return;
-    h+=`<h3>${r}</h3>`+list.map(x=>`<div class="row" style="margin-bottom:6px;flex-wrap:wrap">
-      <div style="min-width:180px"><b>${esc(x.name)}</b> <span class="muted">${esc(x.phone)}${x.plate?' · 🚗 '+esc(x.plate):''}${x.paynow?' · PayNow: '+esc(x.paynow):''}${x.friendOf?' · friend of '+esc(x.friendOf):''}</span></div>
-      <span class="badge" style="flex:0;white-space:nowrap;background:${x.netPref==='High'?'#fed7aa':x.netPref==='Low'?'#a5f3fc':'#f3f4f6'}">${NET_PREFS[x.netPref]}</span>
-      ${x.pwDefault?'<span class="badge" style="flex:0">default pw</span>':''}
-      ${x.payRequired?'':'<span class="badge" style="flex:0;white-space:nowrap;background:#ddd6fe">no payment</span>'}
-      <button class="sec" style="flex:0" onclick="shareInvite('${x.id}')">Invite</button>
-      <button class="sec" style="flex:0" onclick="editing='${x.id}';render()">Edit</button>
-      <button class="sec" style="flex:0;white-space:nowrap" onclick="resetPw('${x.id}')">Reset pw</button>
-      <button class="danger" style="flex:0" onclick="delMember('${x.id}')">Remove</button></div>`).join('');
-  });
-  return h+`</div>`;
+    ${editing?`<button class="sec" onclick="editing=null;mui.form=false;render()">Cancel</button>`:`<button class="sec" onclick="mui.form=false;render()">Cancel</button>`}</div></div>`;
+  return h;
+}
+
+/* ---------- members: list, search, filters, details ---------- */
+const mui = { q:'', filter:'all', sort:'name', open:null, form:false };
+const INACTIVE_DAYS = 60;
+const MFILTERS = { all:'All', Admin:'Admin', Premium:'Premium', 'Guest-PG':'Guest-PG', Guest:'Guest',
+  defaultpw:'🔑 Default password', nopay:'💸 No payment', added:'➕ Added by Premium', inactive:`💤 Inactive ${INACTIVE_DAYS}d+` };
+
+/** check-in history for one member: approved games, requests, unpaid */
+function memberStats(id){
+  const played = db.games.filter(g=>g.checkins.includes(id)).sort((a,b)=>b.date.localeCompare(a.date));
+  const reqs = db.games.flatMap(g=>g.requests.filter(r=>r.id===id).map(r=>({g, status:r.status})));
+  const unpaidG = played.filter(g=>unpaid(g,id));
+  const last = played.find(g=>parseDate(g.date)<=today());
+  const broughtCount = db.games.reduce((n,g)=>n + g.checkins.filter(x=>g.reqBy[x]===id).length + g.requests.filter(r=>r.reqBy===id).length, 0);
+  return { played, reqs, unpaidG, last, broughtCount };
+}
+function isInactive(id){
+  const s = memberStats(id);
+  if (!s.last) return true;
+  return (today() - parseDate(s.last.date)) / 86400000 > INACTIVE_DAYS;
+}
+function memberMatches(m){
+  const q = mui.q.trim().toLowerCase();
+  if (q && !(`${m.name} ${m.phone} ${m.plate} ${m.paynow} ${m.friendOf}`.toLowerCase().includes(q))) return false;
+  switch (mui.filter){
+    case 'all': return true;
+    case 'defaultpw': return m.pwDefault;
+    case 'nopay': return !m.payRequired;
+    case 'added': return !!m.addedBy;
+    case 'inactive': return isInactive(m.id);
+    default: return m.role===mui.filter;
+  }
+}
+
+function membersView(){
+  const ms = db.members, cnt = r => ms.filter(m=>m.role===r).length, dpw = ms.filter(m=>m.pwDefault).length;
+  const stat = (f,l,n) => `<a href="#" onclick="mui.filter='${f}';render();return false" style="text-decoration:none;color:inherit;white-space:nowrap">${l} <b>${n}</b></a>`;
+  let h = `<div class="card">
+    <div class="row" style="flex-wrap:wrap"><h2 style="margin:0">👥 ${ms.length} members</h2>
+      <button style="flex:0;white-space:nowrap" onclick="editing=null;mui.form=true;render()">➕ Add member</button>
+      <button class="sec" style="flex:0;white-space:nowrap" onclick="shareInvite()">🔗 Share link</button></div>
+    <div class="muted" style="display:flex;gap:12px;flex-wrap:wrap;margin-top:6px">
+      ${stat('Admin','🟡 Admin',cnt('Admin'))}${stat('Premium','🟢 Premium',cnt('Premium'))}${stat('Guest-PG','🔵 Guest-PG',cnt('Guest-PG'))}${stat('Guest','⚪ Guest',cnt('Guest'))}
+      ${dpw?stat('defaultpw','⚠ default password',dpw):''}</div></div>`;
+  if (mui.form) h += memberForm();
+  h += `<div class="card">
+    <input id="msearch" placeholder="🔍 Search name, phone, car plate…" value="${esc(mui.q)}" oninput="mui.q=this.value;updateMemberList()">
+    <div style="display:flex;gap:4px;flex-wrap:wrap;margin-bottom:8px">${Object.entries(MFILTERS).map(([k,l])=>
+      `<button class="${mui.filter===k?'':'sec'}" style="padding:4px 8px;font-size:12px" onclick="mui.filter='${k}';render()">${l}</button>`).join('')}</div>
+    <div class="row"><label style="flex:0;white-space:nowrap">Sort</label>
+      <select style="margin:0" onchange="mui.sort=this.value;updateMemberList()">
+        ${[['name','Name'],['role','Role'],['new','Newest'],['last','Last played']].map(([k,l])=>`<option value="${k}" ${mui.sort===k?'selected':''}>${l}</option>`).join('')}</select></div>
+    <div id="mlist" style="margin-top:8px">${memberListHtml()}</div></div>`;
+  return h;
+}
+function updateMemberList(){ const el=document.getElementById('mlist'); if(el) el.innerHTML = memberListHtml(); }
+
+function memberListHtml(){
+  const roleOrder = { Admin:0, Premium:1, 'Guest-PG':2, Guest:3 };
+  const lastDate = id => memberStats(id).last?.date || '';
+  let list = db.members.filter(memberMatches);
+  list.sort((a,b)=> mui.sort==='role' ? (roleOrder[a.role]-roleOrder[b.role] || a.name.localeCompare(b.name))
+    : mui.sort==='new' ? (b.createdAt||'').localeCompare(a.createdAt||'')
+    : mui.sort==='last' ? lastDate(b.id).localeCompare(lastDate(a.id))
+    : a.name.localeCompare(b.name));
+  if (!list.length) return `<p class="muted">No members match.</p>`;
+  return `<div class="muted" style="margin-bottom:4px">${list.length} shown</div>` + list.map(m=>{
+    const open = mui.open===m.id;
+    const icons = (m.pwDefault?'🔑':'') + (m.payRequired?'':'💸') + (m.netPref==='High'?'⬆':m.netPref==='Low'?'⬇':'') + (m.addedBy?'➕':'');
+    return `<div style="border-bottom:1px solid #f3f4f6">
+      <div class="row" style="padding:7px 0;cursor:pointer" onclick="mui.open=${open?'null':`'${m.id}'`};updateMemberList()">
+        <div style="white-space:nowrap;overflow:hidden;text-overflow:ellipsis"><span class="dot" style="background:${ROLE_DOT[m.role]}"></span><b>${esc(m.name)}</b>
+          <span class="muted">${esc(m.phone)}</span></div>
+        <span style="flex:0;white-space:nowrap">${icons} ${open?'▴':'▾'}</span></div>
+      ${open ? memberDetail(m) : ''}</div>`;
+  }).join('') + `<p class="muted" style="margin-top:6px">🔑 default password · 💸 no payment · ⬆ High / ⬇ Low net · ➕ added by Premium</p>`;
+}
+
+/** 7. details card with history, unpaid games and actions */
+function memberDetail(m){
+  const s = memberStats(m.id), fee = parseFloat(db.settings.guestFee)||0;
+  const addedBy = m.addedBy ? db.members.find(x=>x.id===m.addedBy)?.name : null;
+  const brought = db.members.filter(x=>x.addedBy===m.id);
+  const line = (l,v) => v ? `<div><span class="muted">${l}:</span> ${v}</div>` : '';
+  return `<div style="background:#f9fafb;border-radius:8px;padding:10px;margin-bottom:8px;font-size:14px">
+    ${line('Role', `<span class="badge b-${m.role}" style="margin:0">${m.role}</span>`)}
+    ${line('Phone', esc(m.phone))}${line('Car plate', esc(m.plate))}${line('PayNow name', esc(m.paynow))}
+    ${line('Friend of', esc(m.friendOf))}${line('Added by', esc(addedBy))}
+    ${line('Net preference', NET_PREFS[m.netPref])}${line('Payment', m.payRequired?'required':'not required')}
+    ${line('Password', m.pwDefault?'⚠ still the default (phone number)':'changed')}
+    ${line('Games played', `${s.played.filter(g=>parseDate(g.date)<=today()).length}${s.last?' · last '+fmt(parseDate(s.last.date)):' · never'}`)}
+    ${s.broughtCount?line('Guest requests made', s.broughtCount):''}
+    ${brought.length?line('Guest accounts added', brought.map(x=>esc(x.name)).join(', ')):''}
+    ${s.unpaidG.length?`<div style="margin-top:6px;color:#dc2626"><b>💰 Unpaid: ${s.unpaidG.length}${fee?' · $'+(fee*s.unpaidG.length).toFixed(2):''}</b></div>
+      ${s.unpaidG.map(g=>`<div class="row" style="padding:2px 0"><div>${fmt(parseDate(g.date))}</div>
+        <label style="flex:0;white-space:nowrap"><input type="checkbox" style="width:auto;margin:0" onchange="setPaid('${g.id}','${m.id}',this.checked)"> paid</label></div>`).join('')}`:''}
+    ${s.played.length||s.reqs.length?`<details style="margin-top:6px"><summary>History (${s.played.length+s.reqs.length})</summary>
+      ${[...s.played.map(g=>({g,st:'approved'})), ...s.reqs.map(r=>({g:r.g,st:r.status}))]
+        .sort((a,b)=>b.g.date.localeCompare(a.g.date)).slice(0,20)
+        .map(x=>`<div class="muted">${fmt(parseDate(x.g.date))} · ${STATUS[x.st]}${x.g.walkin[m.id]?' · 🚶':''}${x.st==='approved'&&needsPay(x.g,m.id)?(x.g.paid[m.id]?' · paid':' · 💰 unpaid'):''}</div>`).join('')}</details>`:''}
+    <div class="row" style="flex-wrap:wrap;gap:6px;margin-top:8px;justify-content:flex-start">
+      <button class="sec" style="flex:0" onclick="editing='${m.id}';mui.form=true;render();scrollTo(0,0)">✏️ Edit</button>
+      <button class="sec" style="flex:0" onclick="shareInvite('${m.id}')">📨 Invite</button>
+      <button class="sec" style="flex:0;white-space:nowrap" onclick="resetPw('${m.id}')">🔑 Reset password</button>
+      <button class="danger" style="flex:0" onclick="delMember('${m.id}')">Remove</button></div></div>`;
 }
 async function saveMember(){
   const v=id=>document.getElementById(id).value.trim();
@@ -699,7 +786,7 @@ async function saveMember(){
     // net preference is saved directly (admins may update members)
     return sb.from('members').update({ net_pref: net }).eq('phone', data.phone);
   });
-  if (ok){ editing=null; render(); }
+  if (ok){ editing=null; mui.form=false; render(); }
 }
 function delMember(id){
   const m=db.members.find(x=>x.id===id);
@@ -867,7 +954,7 @@ document.addEventListener('visibilitychange', ()=>{
    The service worker always fetches fresh files, so new uploads show up automatically.
    APP_VERSION is shown at the bottom of the page and names the offline cache:
    change it when you upload a new version (e.g. 2026-12-29.1) to clear old offline copies. */
-const APP_VERSION = '2026-12-28.6';
+const APP_VERSION = '2026-12-28.7';
 if ('serviceWorker' in navigator){
   let reloading = false;
   const hadController = !!navigator.serviceWorker.controller;
