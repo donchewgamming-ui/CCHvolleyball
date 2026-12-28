@@ -29,6 +29,12 @@
   .row>*{flex:1}
   .badge{display:inline-block;font-size:11px;padding:2px 8px;border-radius:99px;background:#e5e7eb;margin-left:6px}
   .b-Walk-in{background:#fbcfe8}
+  .grid{display:grid;grid-template-columns:1fr 1fr;gap:2px 12px}
+  @media (min-width:600px){ .grid{grid-template-columns:1fr 1fr 1fr} }
+  .chip{font-size:13px;padding:4px 0;border-bottom:1px solid #f3f4f6;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .dot{display:inline-block;width:8px;height:8px;border-radius:50%;margin-right:5px;vertical-align:middle}
+  .bar{height:6px;background:#e5e7eb;border-radius:99px;overflow:hidden}
+  .bar>div{height:100%;border-radius:99px}
   .b-Admin{background:#fde68a}.b-Premium{background:#bbf7d0}.b-Guest-PG{background:#bfdbfe}.b-Guest{background:#e5e7eb}
   .muted{color:#6b7280;font-size:13px}
   ul,ol{padding-left:18px;margin:6px 0}
@@ -258,53 +264,144 @@ function gamesView(admin){
     <button onclick="addGame()">Add game</button></div>`;
   h += unpaidCard();
   if (!upcoming.length) h += `<div class="card muted">No upcoming games${me.role==='Guest'?' this week. Games appear here from the Monday of the game week.':'.'}</div>`;
+  // 5. next game opens in full, later games start as one-line rows
+  if (!ui.init && upcoming.length){ ui.open.add(upcoming[0].id); ui.init = true; }
   upcoming.forEach(g=> h += gameCard(g, admin));
+  if (upcoming.length) h += `<p class="muted" style="text-align:center">🟡 Admin · 🟢 Premium · 🔵 Guest-PG · ⚪ Guest · 🚶 walk-in · ⏰ leaves early · 💰 not paid</p>`;
   return h;
+}
+
+/* ---------- game card UI state (kept across refreshes) ---------- */
+const ui = { init:false, open:new Set(), list:new Set(), panel:{}, manage:new Set(), filter:{} };
+function uiToggle(set, id){ ui[set].has(id) ? ui[set].delete(id) : ui[set].add(id); render(); }
+function uiPanel(gid, p){ ui.panel[gid] = ui.panel[gid]===p ? null : p; render(); }
+function uiFilter(gid, f){ ui.filter[gid] = f; render(); }
+
+const ROLE_DOT = { Admin:'#f59e0b', Premium:'#22c55e', 'Guest-PG':'#3b82f6', Guest:'#9ca3af' };
+const unpaid = (g,id) => needsPay(g,id) && !g.paid[id];
+
+/** 4. slot progress bar */
+function progressBar(g){
+  const L=limits(g), C=counts(g), pct=Math.min(100, Math.round(C.total/L.maxPlayers*100));
+  const col = C.total>=L.maxPlayers ? '#dc2626' : pct>=80 ? '#f59e0b' : '#22c55e';
+  return `<div class="bar"><div style="width:${pct}%;background:${col}"></div></div>`;
+}
+/** my status in one line, e.g. "✅ Checked in · ⏰ 21:30 · 💰 not paid" */
+function myStatusText(g){
+  if (!g.checkins.includes(me.id)) return '';
+  return `✅ ${g.walkin[me.id]?'Walk-in':'Checked in'}${g.leaveAt[me.id]?' · ⏰ '+esc(g.leaveAt[me.id]):''}${needsPay(g,me.id)?(g.paid[me.id]?' · 💰 paid':' · <b style="color:#dc2626">💰 not paid</b>'):''}`;
 }
 
 function gameCard(g, admin){
   const L=limits(g), C=counts(g);
-  const mine = g.checkins.includes(me.id);
-  const chk = canCheckIn(me, g);
-  const list = g.checkins.map(id=>db.members.find(m=>m.id===id)||{id,name:'(removed)',role:'Guest'})
-    .map(m=>`<li>${esc(m.name)}<span class="badge b-${m.role}">${m.role}</span>${g.walkin[m.id]?'<span class="badge b-Walk-in">Walk-in</span>':''}${g.leaveAt[m.id]?`<span class="badge" style="background:#fef08a">leaves ${esc(g.leaveAt[m.id])}</span>`:''}${m.friendOf?` <span class="muted">(friend of ${esc(m.friendOf)})</span>`:''}
-      ${needsPay(g, m.id) ? (admin
-        ? `<label style="margin-left:6px"><input type="checkbox" style="width:auto;margin:0" ${g.paid[m.id]?'checked':''} onchange="setPaid('${g.id}','${m.id}',this.checked)"> paid</label>`
-        : `<span class="badge" style="background:${g.paid[m.id]?'#bbf7d0':'#fecaca'}">${g.paid[m.id]?'Paid':'Not paid'}</span>`) : ''}
-      ${admin?` <a href="#" onclick="adminRemove('${g.id}','${m.id}');return false">remove</a>`:''}</li>`).join('');
-  let h = `<div class="card"><h2>${fmt(parseDate(g.date))} · ${esc(g.time)}</h2>
-    <div class="muted">${esc(g.venue||'')}${g.specialEvent?' · <b>Special event</b>':''}</div>
-    <p>Players: <b>${C.total}/${L.maxPlayers}</b> · Guests: <b>${C.guests}/${L.maxGuests}</b> · Walk-ins: <b>${C.walkins}/${L.maxWalkins}</b>
-    ${g.guestCheckin?'':' · <span class="muted">Guest check-in off</span>'}</p>`;
-  if (mine && needsPay(g, me.id)) h += paymentBox(g);
-  if (mine) {
-    if (new Date() < gameStart(g)) h += leaveEarlyBox(g) + `<button class="sec" onclick="checkOut('${g.id}')">Cancel my check-in</button>`;
-    else h += `<p class="muted">Game has started – check-in can no longer be cancelled.</p>`;
-  }
-  else {
-    h += `<button ${chk.ok?'':'disabled'} onclick="checkIn('${g.id}')">Check in</button>`;
+  const open = ui.open.has(g.id);
+  const head = `<div onclick="uiToggle('open','${g.id}')" style="cursor:pointer">
+    <div class="row" style="align-items:baseline">
+      <h2 style="margin:0">${fmt(parseDate(g.date))} · ${esc(g.time)}</h2>
+      <span style="flex:0;white-space:nowrap;font-weight:600">${C.total}/${L.maxPlayers} ${open?'▴':'▾'}</span></div>
+    <div class="muted">${esc(g.venue||'')}${g.specialEvent?' · <b>Special event</b>':''}${!open&&g.checkins.includes(me.id)?' · '+myStatusText(g):''}</div></div>`;
+  if (!open) return `<div class="card" style="padding:10px 14px">${head}<div style="margin-top:6px">${progressBar(g)}</div></div>`;
+
+  let h = `<div class="card">${head}<div style="margin:8px 0 4px">${progressBar(g)}</div>
+    <div class="muted">Guests ${C.guests}/${L.maxGuests} · Walk-ins ${C.walkins}/${L.maxWalkins}${g.guestCheckin?'':' · Guest check-in off'}</div>`;
+  h += myStatusBar(g);
+  h += playerList(g, admin);
+  if (admin) h += `<button class="sec" style="margin-top:8px;width:100%" onclick="uiToggle('manage','${g.id}')">⚙ ${ui.manage.has(g.id)?'Close admin':'Admin: manage this game'}</button>`
+               + (ui.manage.has(g.id) ? managePanel(g) : '');
+  return h + `</div>`;
+}
+
+/** 3. compact status bar with small action buttons */
+function myStatusBar(g){
+  const mine = g.checkins.includes(me.id), started = new Date() >= gameStart(g);
+  let h = `<div style="background:#f9fafb;border-radius:8px;padding:8px;margin:8px 0">`;
+  if (mine){
+    h += `<div>${myStatusText(g)}</div>`;
+    const p = ui.panel[g.id];
+    const btn = (k,l) => `<button class="${p===k?'':'sec'}" style="padding:5px 10px;font-size:13px" onclick="uiPanel('${g.id}','${k}')">${l}</button>`;
+    h += `<div class="row" style="flex-wrap:wrap;gap:6px;margin-top:6px;justify-content:flex-start">`
+      + (!started ? btn('leave','⏰ Leave early') : '')
+      + (needsPay(g,me.id) ? btn('pay','💰 Payment') : '')
+      + (!started ? `<button class="sec" style="padding:5px 10px;font-size:13px;color:#dc2626" onclick="checkOut('${g.id}')">Cancel</button>`
+                  : `<span class="muted">Game started – can't cancel</span>`)
+      + `</div>`;
+    if (p==='leave' && !started) h += leaveEarlyBox(g);
+    if (p==='pay') h += paymentBox(g);
+  } else {
+    const chk = canCheckIn(me, g);
+    h += `<div class="row" style="flex-wrap:wrap;gap:6px;justify-content:flex-start">
+      <button ${chk.ok?'':'disabled'} onclick="checkIn('${g.id}')">Check in</button>`;
     if (['Admin','Premium'].includes(me.role)){
       const wk = canWalkIn(me, g);
-      h += ` <button style="background:#db2777" ${wk.ok?'':'disabled'} onclick="checkIn('${g.id}',true)">Walk in</button>`;
-      if (chk.ok && !wk.ok) h += `<span class="muted"> ${esc(wk.reason)}</span>`;
+      h += `<button style="background:#db2777" ${wk.ok?'':'disabled'} onclick="checkIn('${g.id}',true)">🚶 Walk in</button>`;
+      if (chk.ok && !wk.ok) h += `<span class="muted">${esc(wk.reason)}</span>`;
     }
-    if (!chk.ok) h += `<span class="muted"> ${esc(chk.reason)}</span>`;
+    if (!chk.ok) h += `<span class="muted">${esc(chk.reason)}</span>`;
+    h += `</div>`;
   }
-  h += `<h3>Checked in</h3>${list?`<ol>${list}</ol>`:'<p class="muted">Nobody yet</p>'}`;
-  if (admin && g.checkins.length) h += netReport(g);
-  if (admin) h += `<details><summary>Admin settings for this game</summary>
-    <div class="row"><div><label>Max players (blank = default ${db.settings.defaultMaxPlayers})</label>
+  return h + `</div>`;
+}
+
+/** 7. admin filters */
+const FILTERS = { all:'All', unpaid:'💰 Unpaid', walkin:'🚶 Walk-in', leave:'⏰ Leaving', High:'High net', Low:'Low net', Either:'Either' };
+function passFilter(g, m, f){
+  switch(f){
+    case 'unpaid': return unpaid(g, m.id);
+    case 'walkin': return !!g.walkin[m.id];
+    case 'leave':  return !!g.leaveAt[m.id];
+    case 'High': case 'Low': return m.netPref===f;
+    case 'Either': return m.netPref!=='High' && m.netPref!=='Low';
+    default: return true;
+  }
+}
+
+/** 1 + 2. collapsible, grouped, two-column player list */
+function playerList(g, admin){
+  const n = g.checkins.length;
+  if (!n) return `<p class="muted">Nobody checked in yet.</p>`;
+  const show = ui.list.has(g.id);
+  let h = `<button class="sec" style="width:100%" onclick="uiToggle('list','${g.id}')">${show?'Hide':'Show'} players (${n}) ${show?'▴':'▾'}</button>`;
+  if (!show) return h;
+  const f = admin ? (ui.filter[g.id]||'all') : 'all';
+  if (admin) h += `<div style="display:flex;gap:4px;flex-wrap:wrap;margin:8px 0">${Object.entries(FILTERS).map(([k,l])=>
+      `<button class="${f===k?'':'sec'}" style="padding:4px 8px;font-size:12px" onclick="uiFilter('${g.id}','${k}')">${l}</button>`).join('')}</div>`;
+  const ms = g.checkins.map(id=>db.members.find(m=>m.id===id)||{id,name:'(removed)',role:'Guest'}).filter(m=>passFilter(g,m,f));
+  const chip = m => `<div class="chip" title="${esc(m.name)} · ${m.role}${g.leaveAt[m.id]?' · leaves '+esc(g.leaveAt[m.id]):''}${m.friendOf?' · friend of '+esc(m.friendOf):''}">
+      <span class="dot" style="background:${ROLE_DOT[m.role]||'#9ca3af'}"></span>${m.id===me.id?'<b>':''}${esc(m.name)}${m.id===me.id?'</b>':''}
+      ${g.leaveAt[m.id]?`<span class="muted" style="font-size:11px">⏰${esc(g.leaveAt[m.id])}</span>`:''}${unpaid(g,m.id)?'💰':''}</div>`;
+  const groups = [
+    ['Members', ms.filter(m=>!g.walkin[m.id] && !isGuestRole(m.role))],
+    ['Guests',  ms.filter(m=>!g.walkin[m.id] && isGuestRole(m.role))],
+    ['🚶 Walk-ins', ms.filter(m=>g.walkin[m.id])]
+  ];
+  groups.forEach(([t,list])=>{ if(list.length) h += `<h3>${t} (${list.length})</h3><div class="grid">${list.map(chip).join('')}</div>`; });
+  if (!ms.length) h += `<p class="muted">No players match this filter.</p>`;
+  return h;
+}
+
+/** 6. admin tools for one game, kept out of the normal view */
+function managePanel(g){
+  const rows = g.checkins.map(id=>db.members.find(m=>m.id===id)||{id,name:'(removed)',role:'Guest'}).map(m=>
+    `<div class="row" style="border-bottom:1px solid #f3f4f6;padding:4px 0">
+      <div><span class="dot" style="background:${ROLE_DOT[m.role]||'#9ca3af'}"></span>${esc(m.name)}${g.walkin[m.id]?' 🚶':''}${g.leaveAt[m.id]?' ⏰'+esc(g.leaveAt[m.id]):''}</div>
+      ${needsPay(g,m.id)?`<label style="flex:0;white-space:nowrap"><input type="checkbox" style="width:auto;margin:0" ${g.paid[m.id]?'checked':''} onchange="setPaid('${g.id}','${m.id}',this.checked)"> paid</label>`:''}
+      <a href="#" style="flex:0" onclick="adminRemove('${g.id}','${m.id}');return false">remove</a></div>`).join('');
+  return `<div style="border:1px solid #e5e7eb;border-radius:8px;padding:10px;margin-top:8px">
+    ${g.checkins.length ? netReport(g) : ''}
+    <details style="margin-top:8px"><summary><b>Players & payments</b> (${g.checkins.length})</summary>${rows||'<p class="muted">Nobody yet</p>'}</details>
+    <h3>Check in a member</h3>
+    <div class="row"><select id="add-${g.id}">${db.members.filter(m=>!g.checkins.includes(m.id)).map(m=>`<option value="${m.id}">${esc(m.name)} (${m.role})</option>`).join('')}</select>
+      <button class="sec" style="flex:0" onclick="adminAdd('${g.id}')">Add</button></div>
+    <h3>Limits</h3>
+    <div class="row"><div><label>Max players (default ${db.settings.defaultMaxPlayers})</label>
       <input type="number" min="1" value="${g.maxPlayers??''}" onchange="setGame('${g.id}','maxPlayers',this.value)"></div>
-    <div><label>Max guests (blank = default ${db.settings.defaultMaxGuests})</label>
-      <input type="number" min="0" value="${g.maxGuests??''}" onchange="setGame('${g.id}','maxGuests',this.value)"></div></div>
-    <label>Max walk-ins (blank = default ${db.settings.defaultMaxWalkins})</label>
-      <input type="number" min="0" value="${g.maxWalkins??''}" onchange="setGame('${g.id}','maxWalkins',this.value)">
+    <div><label>Max guests (default ${db.settings.defaultMaxGuests})</label>
+      <input type="number" min="0" value="${g.maxGuests??''}" onchange="setGame('${g.id}','maxGuests',this.value)"></div>
+    <div><label>Max walk-ins (default ${db.settings.defaultMaxWalkins})</label>
+      <input type="number" min="0" value="${g.maxWalkins??''}" onchange="setGame('${g.id}','maxWalkins',this.value)"></div></div>
     <div class="chk"><input type="checkbox" ${g.guestCheckin?'checked':''} onchange="setGame('${g.id}','guestCheckin',this.checked)"> Guest check-in allowed</div>
     <div class="chk"><input type="checkbox" ${g.specialEvent?'checked':''} onchange="setGame('${g.id}','specialEvent',this.checked)"> Special event (plain Guests may also check in)</div>
-    <div class="row"><select id="add-${g.id}">${db.members.filter(m=>!g.checkins.includes(m.id)).map(m=>`<option value="${m.id}">${esc(m.name)} (${m.role})</option>`).join('')}</select>
-      <button class="sec" onclick="adminAdd('${g.id}')">Check in member</button></div>
-    <button class="danger" onclick="delGame('${g.id}')">Delete game</button></details>`;
-  return h + `</div>`;
+    <button class="danger" onclick="delGame('${g.id}')">Delete game</button></div>`;
 }
 
 /** game start as a date-time (blank time = end of the day) */
@@ -625,7 +722,7 @@ document.addEventListener('visibilitychange', ()=>{
    The service worker always fetches fresh files, so new uploads show up automatically.
    APP_VERSION is shown at the bottom of the page and names the offline cache:
    change it when you upload a new version (e.g. 2026-12-29.1) to clear old offline copies. */
-const APP_VERSION = '2026-12-28.3';
+const APP_VERSION = '2026-12-28.4';
 if ('serviceWorker' in navigator){
   let reloading = false;
   const hadController = !!navigator.serviceWorker.controller;
