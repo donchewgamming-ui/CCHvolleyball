@@ -286,6 +286,15 @@ function progressBar(g){
   const col = C.total>=L.maxPlayers ? '#dc2626' : pct>=80 ? '#f59e0b' : '#22c55e';
   return `<div class="bar"><div style="width:${pct}%;background:${col}"></div></div>`;
 }
+/** net preference totals for checked-in players */
+function netTotals(g){
+  if (!g.checkins.length) return '';
+  const ms = g.checkins.map(id=>db.members.find(m=>m.id===id)).filter(Boolean);
+  const n = k => ms.filter(m=> k==='Either' ? (m.netPref!=='High' && m.netPref!=='Low') : m.netPref===k).length;
+  const pill = (bg,l,v) => `<span style="background:${bg};border-radius:99px;padding:2px 10px;font-size:13px;white-space:nowrap">${l} <b>${v}</b></span>`;
+  return `<div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:6px">
+    ${pill('#fed7aa','⬆ High net',n('High'))}${pill('#a5f3fc','⬇ Low net',n('Low'))}${pill('#f3f4f6','↕ Either',n('Either'))}</div>`;
+}
 /** my status in one line, e.g. "✅ Checked in · ⏰ 21:30 · 💰 not paid" */
 function myStatusText(g){
   if (!g.checkins.includes(me.id)) return '';
@@ -303,7 +312,8 @@ function gameCard(g, admin){
   if (!open) return `<div class="card" style="padding:10px 14px">${head}<div style="margin-top:6px">${progressBar(g)}</div></div>`;
 
   let h = `<div class="card">${head}<div style="margin:8px 0 4px">${progressBar(g)}</div>
-    <div class="muted">Guests ${C.guests}/${L.maxGuests} · Walk-ins ${C.walkins}/${L.maxWalkins}${g.guestCheckin?'':' · Guest check-in off'}</div>`;
+    <div class="muted">Guests ${C.guests}/${L.maxGuests} · Walk-ins ${C.walkins}/${L.maxWalkins}${g.guestCheckin?'':' · Guest check-in off'}</div>
+    ${netTotals(g)}`;
   h += myStatusBar(g);
   h += playerList(g, admin);
   if (admin) h += `<button class="sec" style="margin-top:8px;width:100%" onclick="uiToggle('manage','${g.id}')">⚙ ${ui.manage.has(g.id)?'Close admin':'Admin: manage this game'}</button>`
@@ -722,7 +732,7 @@ document.addEventListener('visibilitychange', ()=>{
    The service worker always fetches fresh files, so new uploads show up automatically.
    APP_VERSION is shown at the bottom of the page and names the offline cache:
    change it when you upload a new version (e.g. 2026-12-29.1) to clear old offline copies. */
-const APP_VERSION = '2026-12-28.4';
+const APP_VERSION = '2026-12-28.5';
 if ('serviceWorker' in navigator){
   let reloading = false;
   const hadController = !!navigator.serviceWorker.controller;
