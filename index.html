@@ -115,10 +115,10 @@ async function refresh(){
   if (!db.members.some(x=>x.id===me.id)) db.members.push(me);
   db.games = g.data.map(x=>({ id:x.id, date:x.date, time:x.time, venue:x.venue, maxPlayers:x.max_players,
     maxGuests:x.max_guests, maxWalkins:x.max_walkins, guestCheckin:x.guest_checkin, specialEvent:x.special_event,
-    checkins:[], paid:{}, payReq:{}, walkin:{} }));
+    checkins:[], paid:{}, payReq:{}, walkin:{}, leaveAt:{} }));
   const byId = Object.fromEntries(db.games.map(x=>[x.id,x]));
   c.data.forEach(r=>{ const gm=byId[r.game_id]; if(!gm) return;
-    gm.checkins.push(r.member_id); gm.paid[r.member_id]=r.paid; gm.payReq[r.member_id]=r.pay_required; gm.walkin[r.member_id]=!!r.walkin; });
+    gm.checkins.push(r.member_id); gm.paid[r.member_id]=r.paid; gm.payReq[r.member_id]=r.pay_required; gm.walkin[r.member_id]=!!r.walkin; gm.leaveAt[r.member_id]=r.leave_at||null; });
 }
 
 /* ---------- date helpers ---------- */
@@ -269,7 +269,7 @@ function gameCard(g, admin){
   const mine = g.checkins.includes(me.id);
   const chk = canCheckIn(me, g);
   const list = g.checkins.map(id=>db.members.find(m=>m.id===id)||{id,name:'(removed)',role:'Guest'})
-    .map(m=>`<li>${esc(m.name)}<span class="badge b-${m.role}">${m.role}</span>${g.walkin[m.id]?'<span class="badge b-Walk-in">Walk-in</span>':''}${m.friendOf?` <span class="muted">(friend of ${esc(m.friendOf)})</span>`:''}
+    .map(m=>`<li>${esc(m.name)}<span class="badge b-${m.role}">${m.role}</span>${g.walkin[m.id]?'<span class="badge b-Walk-in">Walk-in</span>':''}${g.leaveAt[m.id]?`<span class="badge" style="background:#fef08a">leaves ${esc(g.leaveAt[m.id])}</span>`:''}${m.friendOf?` <span class="muted">(friend of ${esc(m.friendOf)})</span>`:''}
       ${needsPay(g, m.id) ? (admin
         ? `<label style="margin-left:6px"><input type="checkbox" style="width:auto;margin:0" ${g.paid[m.id]?'checked':''} onchange="setPaid('${g.id}','${m.id}',this.checked)"> paid</label>`
         : `<span class="badge" style="background:${g.paid[m.id]?'#bbf7d0':'#fecaca'}">${g.paid[m.id]?'Paid':'Not paid'}</span>`) : ''}
@@ -280,7 +280,7 @@ function gameCard(g, admin){
     ${g.guestCheckin?'':' · <span class="muted">Guest check-in off</span>'}</p>
     <p class="muted">Guest-PG check-in opens ${fmt(guestPgOpenDate(g.date))}</p>`;
   if (mine && needsPay(g, me.id)) h += paymentBox(g);
-  if (mine) { if (parseDate(g.date) >= today()) h += `<button class="sec" onclick="checkOut('${g.id}')">Cancel my check-in</button>`; }
+  if (mine) { if (parseDate(g.date) >= today()) h += leaveEarlyBox(g) + `<button class="sec" onclick="checkOut('${g.id}')">Cancel my check-in</button>`; }
   else {
     h += `<button ${chk.ok?'':'disabled'} onclick="checkIn('${g.id}')">Check in</button>`;
     if (['Admin','Premium'].includes(me.role)){
@@ -307,9 +307,25 @@ function gameCard(g, admin){
   return h + `</div>`;
 }
 
+/* ---------- leaving early ---------- */
+function leaveEarlyBox(g){
+  const t = g.leaveAt[me.id];
+  return `<div style="background:#fefce8;border:1px solid #fde68a;border-radius:8px;padding:8px;margin:8px 0">
+    <div class="chk" style="margin:0"><input type="checkbox" id="le-${g.id}" ${t?'checked':''}
+      onchange="document.getElementById('lt-${g.id}').style.display=this.checked?'flex':'none'; if(!this.checked) setLeaveEarly('${g.id}',null)"> I will leave early</div>
+    <div id="lt-${g.id}" class="row" style="display:${t?'flex':'none'};margin-top:6px">
+      <input type="time" id="ltv-${g.id}" value="${esc(t||'')}" style="margin:0">
+      <button class="sec" style="flex:0;white-space:nowrap" onclick="setLeaveEarly('${g.id}', document.getElementById('ltv-${g.id}').value)">Save time</button></div>
+    ${t?`<div class="muted" style="margin-top:4px">Leaving at ${esc(t)}</div>`:''}</div>`;
+}
+function setLeaveEarly(gid, time){
+  if (time === '') return alert('Please enter the time you are leaving');
+  act(()=>sb.rpc('set_leave_early',{p_game:gid, p_member:me.id, p_time:time||null}));
+}
+
 /* ---------- net report (admin only) ---------- */
 function netGroups(g){
-  const ms = g.checkins.map(id=>{ const m=db.members.find(x=>x.id===id); return m && {...m, name: m.name + (g.walkin[id]?' (walk-in)':'')}; }).filter(Boolean);
+  const ms = g.checkins.map(id=>{ const m=db.members.find(x=>x.id===id); return m && {...m, name: m.name + (g.walkin[id]?' (walk-in)':'') + (g.leaveAt[id]?' (leaves '+g.leaveAt[id]+')':'')}; }).filter(Boolean);
   return { High: ms.filter(m=>m.netPref==='High'), Low: ms.filter(m=>m.netPref==='Low'), Either: ms.filter(m=>m.netPref!=='High'&&m.netPref!=='Low') };
 }
 function netReport(g){
@@ -583,7 +599,7 @@ document.addEventListener('visibilitychange', ()=>{
    The service worker always fetches fresh files, so new uploads show up automatically.
    APP_VERSION is shown at the bottom of the page and names the offline cache:
    change it when you upload a new version (e.g. 2026-12-29.1) to clear old offline copies. */
-const APP_VERSION = '2026-12-28.1';
+const APP_VERSION = '2026-12-28.2';
 if ('serviceWorker' in navigator){
   let reloading = false;
   const hadController = !!navigator.serviceWorker.controller;
