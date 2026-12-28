@@ -166,7 +166,6 @@ function canCheckIn(member, g){
   if (member.role==='Admin' || member.role==='Premium') return {ok:true};
   if (member.role==='Guest' && !g.specialEvent) return {ok:false, reason:'Guests can view only'};
   if (!g.guestCheckin) return {ok:false, reason:'Guest check-in disabled for this game'};
-  if (member.role==='Guest-PG' && t < guestPgOpenDate(g.date)) return {ok:false, reason:'Opens '+fmt(guestPgOpenDate(g.date))};
   if (C.guests >= L.maxGuests) return {ok:false, reason:'Guest slots full'};
   return {ok:true};
 }
@@ -249,7 +248,6 @@ function resetPw(id){
 function gamesView(admin){
   const games = [...db.games].sort((a,b)=>a.date.localeCompare(b.date));
   const upcoming = games.filter(g=>parseDate(g.date)>=today());
-  const past = games.filter(g=>parseDate(g.date)<today());
   let h = `<div style="text-align:right;margin-bottom:8px"><button class="sec" onclick="act(()=>{})">↻ Refresh</button></div>`;
   if (admin) h += `<div class="card"><h2>Add game date</h2>
     <div class="row"><div><label>Date</label><input id="gd" type="date"></div>
@@ -258,9 +256,9 @@ function gamesView(admin){
       ? `<select id="gv">${db.settings.venues.map(v=>`<option>${esc(v)}</option>`).join('')}</select>`
       : `<input id="gv" placeholder="Add venues in Settings to pick from a list">`}
     <button onclick="addGame()">Add game</button></div>`;
-  if (!upcoming.length) h += `<div class="card muted">No upcoming games${isGuestRole(me.role)?' this week. Games appear here from the Monday of the game week.':'.'}</div>`;
+  h += unpaidCard();
+  if (!upcoming.length) h += `<div class="card muted">No upcoming games${me.role==='Guest'?' this week. Games appear here from the Monday of the game week.':'.'}</div>`;
   upcoming.forEach(g=> h += gameCard(g, admin));
-  if (past.length) h += `<h3>Past games</h3>` + past.reverse().slice(0, admin?10:20).map(g=>gameCard(g,admin)).join('');
   return h;
 }
 
@@ -277,10 +275,12 @@ function gameCard(g, admin){
   let h = `<div class="card"><h2>${fmt(parseDate(g.date))} · ${esc(g.time)}</h2>
     <div class="muted">${esc(g.venue||'')}${g.specialEvent?' · <b>Special event</b>':''}</div>
     <p>Players: <b>${C.total}/${L.maxPlayers}</b> · Guests: <b>${C.guests}/${L.maxGuests}</b> · Walk-ins: <b>${C.walkins}/${L.maxWalkins}</b>
-    ${g.guestCheckin?'':' · <span class="muted">Guest check-in off</span>'}</p>
-    <p class="muted">Guest-PG check-in opens ${fmt(guestPgOpenDate(g.date))}</p>`;
+    ${g.guestCheckin?'':' · <span class="muted">Guest check-in off</span>'}</p>`;
   if (mine && needsPay(g, me.id)) h += paymentBox(g);
-  if (mine) { if (parseDate(g.date) >= today()) h += leaveEarlyBox(g) + `<button class="sec" onclick="checkOut('${g.id}')">Cancel my check-in</button>`; }
+  if (mine) {
+    if (new Date() < gameStart(g)) h += leaveEarlyBox(g) + `<button class="sec" onclick="checkOut('${g.id}')">Cancel my check-in</button>`;
+    else h += `<p class="muted">Game has started – check-in can no longer be cancelled.</p>`;
+  }
   else {
     h += `<button ${chk.ok?'':'disabled'} onclick="checkIn('${g.id}')">Check in</button>`;
     if (['Admin','Premium'].includes(me.role)){
@@ -305,6 +305,30 @@ function gameCard(g, admin){
       <button class="sec" onclick="adminAdd('${g.id}')">Check in member</button></div>
     <button class="danger" onclick="delGame('${g.id}')">Delete game</button></details>`;
   return h + `</div>`;
+}
+
+/** game start as a date-time (blank time = end of the day) */
+function gameStart(g){
+  const d = parseDate(g.date), m = /^(\d{1,2}):(\d{2})/.exec(g.time||'');
+  if (m) d.setHours(+m[1], +m[2]); else d.setHours(23,59);
+  return d;
+}
+
+/* ---------- my unpaid games ---------- */
+function unpaidCard(){
+  const list = db.games.filter(g=>g.checkins.includes(me.id) && needsPay(g, me.id) && !g.paid[me.id])
+    .sort((a,b)=>a.date.localeCompare(b.date));
+  if (!list.length) return '';
+  const s=db.settings, fee=parseFloat(s.guestFee)||0;
+  return `<div class="card" style="border:2px solid #fca5a5">
+    <h2>💰 Payment not made (${list.length})${fee?' · $'+(fee*list.length).toFixed(2):''}</h2>
+    ${list.map(g=>`<div class="row" style="margin-bottom:6px;border-bottom:1px solid #f3f4f6;padding-bottom:6px">
+      <div>${fmt(parseDate(g.date))} · ${esc(g.time)}${g.venue?' · '+esc(g.venue):''}</div>
+      <label style="flex:0;white-space:nowrap"><input type="checkbox" style="width:auto;margin:0" onchange="setPaid('${g.id}','${me.id}',this.checked)"> I have paid</label></div>`).join('')}
+    ${s.payNowNumber?`<div class="muted">PayNow to <b>${esc(s.payNowNumber)}</b>${s.payNowName?' ('+esc(s.payNowName)+')':''}
+      <button class="sec" style="padding:4px 8px" onclick="copyText(db.settings.payNowNumber)">Copy number</button></div>`:''}
+    ${s.payNowQr?`<img src="${s.payNowQr}" alt="PayNow QR" onclick="showQr()" style="width:110px;margin-top:6px;cursor:pointer;border:1px solid #e5e7eb;border-radius:8px">`:''}
+  </div>`;
 }
 
 /* ---------- leaving early ---------- */
@@ -535,9 +559,11 @@ function settingsView(){
     <button style="flex:0;white-space:nowrap" onclick="addVenue()">Add venue</button></div></div>
     <div class="card"><h2>Rules</h2><ul class="muted">
     <li><b>Admin / Premium</b>: check in any day up to the game date.</li>
-    <li><b>Guest-PG</b>: from Tuesday of the game week.</li>
+    <li><b>Guest-PG</b>: sees all upcoming games and can check in any day (within the guest limit).</li>
+    <li>Check-ins can't be cancelled after the game's date and start time.</li>
     <li><b>Guest</b>: view only, unless the game is a special event.</li>
-    <li>Guests only see games in the game week, plus past games they have not paid for.</li>
+    <li><b>Guest</b> only sees games in the game week.</li>
+    <li>Only current and upcoming games are listed. Unpaid past games appear under "Payment not made".</li>
     <li>Guest-PG and Guest count toward the guest limit.</li></ul></div>`;
 }
 const saveSettingsRow = row => sb.from('settings').update(row).eq('id',1);
@@ -599,7 +625,7 @@ document.addEventListener('visibilitychange', ()=>{
    The service worker always fetches fresh files, so new uploads show up automatically.
    APP_VERSION is shown at the bottom of the page and names the offline cache:
    change it when you upload a new version (e.g. 2026-12-29.1) to clear old offline copies. */
-const APP_VERSION = '2026-12-28.2';
+const APP_VERSION = '2026-12-28.3';
 if ('serviceWorker' in navigator){
   let reloading = false;
   const hadController = !!navigator.serviceWorker.controller;
