@@ -92,7 +92,8 @@ async function loadMe(){
 }
 function mapMember(r){
   return { id:r.id, name:r.name, phone:r.phone||'', role:r.role, plate:r.plate||'', paynow:r.paynow||'',
-           friendOf:r.friend_of||'', payRequired:r.pay_required??false, pwDefault:r.pw_default??false };
+           friendOf:r.friend_of||'', payRequired:r.pay_required??false, pwDefault:r.pw_default??false,
+           netPref:r.net_pref||'Either' };
 }
 async function refresh(){
   await loadMe();
@@ -166,7 +167,7 @@ function render(){
   const admin = me.role==='Admin';
   if (!admin && !['games','password'].includes(tab)) tab='games';
   const t=(k,l)=>`<button class="${tab===k?'':'sec'}" onclick="go('${k}')">${l}</button>`;
-  app.innerHTML = `<div class="tabs">${t('games','Games')}${admin?t('members','Members')+t('payments','Payments')+t('settings','Settings'):''}${t('password','Password')}</div>`
+  app.innerHTML = `<div class="tabs">${t('games','Games')}${admin?t('members','Members')+t('payments','Payments')+t('settings','Settings'):''}${t('password','Profile')}</div>`
     + (me.pwDefault && tab!=='password' ? `<div class="card" style="background:#fef3c7">⚠️ You are using the default password. <a href="#" onclick="go('password');return false">Change it now</a></div>` : '')
     + (tab==='games' ? gamesView(admin) : tab==='members' ? membersView() : tab==='password' ? passwordCard()
        : tab==='payments' ? paymentsView() : settingsView());
@@ -192,8 +193,17 @@ async function login(){
 }
 async function logout(){ await sb.auth.signOut(); me=null; tab='games'; render(); }
 
+const NET_PREFS = { High:'High net', Low:'Low net', Either:'Either' };
+const netSelect = (id, val) => `<select id="${id}">${Object.entries(NET_PREFS).map(([k,l])=>`<option value="${k}" ${val===k?'selected':''}>${l}</option>`).join('')}</select>`;
+function setNetPref(){
+  const v=document.getElementById('np').value;
+  act(()=>sb.rpc('set_net_pref',{p_pref:v})).then(ok=>{ if(ok) alert('Preference saved'); });
+}
 function passwordCard(){
-  return `<div class="card"><h2>Change password</h2>
+  return `<div class="card"><h2>My net preference</h2>
+    <label>I prefer to play</label>${netSelect('np', me.netPref)}
+    <button onclick="setNetPref()">Save preference</button></div>
+    <div class="card"><h2>Change password</h2>
     ${me.pwDefault?'<p style="color:#b45309">⚠️ You are still using the default password (your phone number). Please change it.</p>':''}
     <label>Current password</label><input id="pw0" type="password">
     <label>New password (min 6 characters)</label><input id="pw1" type="password">
@@ -261,6 +271,7 @@ function gameCard(g, admin){
   else h += `<button ${chk.ok?'':'disabled'} onclick="checkIn('${g.id}')">Check in</button>
      ${chk.ok?'':`<span class="muted"> ${esc(chk.reason)}</span>`}`;
   h += `<h3>Checked in</h3>${list?`<ol>${list}</ol>`:'<p class="muted">Nobody yet</p>'}`;
+  if (admin && g.checkins.length) h += netReport(g);
   if (admin) h += `<details><summary>Admin settings for this game</summary>
     <div class="row"><div><label>Max players (blank = default ${db.settings.defaultMaxPlayers})</label>
       <input type="number" min="1" value="${g.maxPlayers??''}" onchange="setGame('${g.id}','maxPlayers',this.value)"></div>
@@ -274,6 +285,27 @@ function gameCard(g, admin){
   return h + `</div>`;
 }
 
+/* ---------- net report (admin only) ---------- */
+function netGroups(g){
+  const ms = g.checkins.map(id=>db.members.find(m=>m.id===id)).filter(Boolean);
+  return { High: ms.filter(m=>m.netPref==='High'), Low: ms.filter(m=>m.netPref==='Low'), Either: ms.filter(m=>m.netPref!=='High'&&m.netPref!=='Low') };
+}
+function netReport(g){
+  const G = netGroups(g);
+  const col = (k,bg) => `<div style="background:${bg};border-radius:8px;padding:8px;min-width:140px">
+    <b>${NET_PREFS[k]} (${G[k].length})</b>
+    ${G[k].length?`<ol style="margin:4px 0">${G[k].map(m=>`<li>${esc(m.name)}${isGuestRole(m.role)?' <span class="muted">(guest)</span>':''}</li>`).join('')}</ol>`:'<div class="muted">–</div>'}</div>`;
+  return `<details style="margin-top:8px"><summary><b>Net report</b> · High ${G.High.length} · Low ${G.Low.length} · Either ${G.Either.length}</summary>
+    <div class="row" style="align-items:flex-start;flex-wrap:wrap;margin-top:8px">${col('High','#fff7ed')}${col('Low','#ecfeff')}${col('Either','#f9fafb')}</div>
+    <button class="sec" style="margin-top:8px" onclick="shareNetReport('${g.id}')">Share / copy report</button></details>`;
+}
+function shareNetReport(id){
+  const g=db.games.find(x=>x.id===id), G=netGroups(g);
+  const part = k => `${NET_PREFS[k]} (${G[k].length}):\n` + (G[k].map((m,i)=>`${i+1}. ${m.name}`).join('\n') || '-');
+  const text = `🏐 ${fmt(parseDate(g.date))} ${g.time}${g.venue?' @ '+g.venue:''}\nPlayers: ${g.checkins.length}\n\n${part('High')}\n\n${part('Low')}\n\n${part('Either')}`;
+  if (navigator.share) navigator.share({ title:'Net report', text }).catch(()=>{});
+  else copyText(text);
+}
 function paymentBox(g){
   const s=db.settings, paid=!!g.paid[me.id];
   return `<div style="border:1px solid ${paid?'#86efac':'#fca5a5'};background:${paid?'#f0fdf4':'#fef2f2'};border-radius:8px;padding:10px;margin:8px 0">
@@ -358,6 +390,7 @@ function membersView(){
     <label>Car plate</label><input id="mc" value="${esc(m.plate)}">
     <label>PayNow name</label><input id="mpn" value="${esc(m.paynow)}">
     <label>Friend of (for guests)</label><input id="mf" value="${esc(m.friendOf)}">
+    <label>Net preference</label>${netSelect('mnp', m.netPref||'Either')}
     <div class="chk"><input id="mpr" type="checkbox" ${(editing ? m.payRequired : true)?'checked':''}> Payment required for each game</div>
     <p class="muted" style="margin-top:-4px">Changing this affects upcoming games only. Past games keep their payment status.</p>
     <div class="row"><button onclick="saveMember()">${editing?'Save':'Add member'}</button>
@@ -373,6 +406,7 @@ function membersView(){
     if(!list.length) return;
     h+=`<h3>${r}</h3>`+list.map(x=>`<div class="row" style="margin-bottom:6px;flex-wrap:wrap">
       <div style="min-width:180px"><b>${esc(x.name)}</b> <span class="muted">${esc(x.phone)}${x.plate?' · 🚗 '+esc(x.plate):''}${x.paynow?' · PayNow: '+esc(x.paynow):''}${x.friendOf?' · friend of '+esc(x.friendOf):''}</span></div>
+      <span class="badge" style="flex:0;white-space:nowrap;background:${x.netPref==='High'?'#fed7aa':x.netPref==='Low'?'#a5f3fc':'#f3f4f6'}">${NET_PREFS[x.netPref]}</span>
       ${x.pwDefault?'<span class="badge" style="flex:0">default pw</span>':''}
       ${x.payRequired?'':'<span class="badge" style="flex:0;white-space:nowrap;background:#ddd6fe">no payment</span>'}
       <button class="sec" style="flex:0" onclick="shareInvite('${x.id}')">Invite</button>
@@ -387,7 +421,13 @@ async function saveMember(){
   const data={name:v('mn'),phone:v('mp').replace(/[^\d+]/g,''),role:v('mr'),plate:v('mc'),paynow:v('mpn'),friend_of:v('mf'),
     pay_required:document.getElementById('mpr').checked};
   if(!data.name||!data.phone) return alert('Display name and phone number are required');
-  const ok = await act(()=>adminCall(editing ? {action:'update', id:editing, ...data} : {action:'create', ...data}));
+  const net = document.getElementById('mnp').value;
+  const ok = await act(async()=>{
+    const r = await adminCall(editing ? {action:'update', id:editing, ...data} : {action:'create', ...data});
+    if (r.error) return r;
+    // net preference is saved directly (admins may update members)
+    return sb.from('members').update({ net_pref: net }).eq('phone', data.phone);
+  });
   if (ok){ editing=null; render(); }
 }
 function delMember(id){
