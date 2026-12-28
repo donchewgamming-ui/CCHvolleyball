@@ -28,6 +28,7 @@
   .row{display:flex;gap:8px;align-items:center}
   .row>*{flex:1}
   .badge{display:inline-block;font-size:11px;padding:2px 8px;border-radius:99px;background:#e5e7eb;margin-left:6px}
+  .b-Walk-in{background:#fbcfe8}
   .b-Admin{background:#fde68a}.b-Premium{background:#bbf7d0}.b-Guest-PG{background:#bfdbfe}.b-Guest{background:#e5e7eb}
   .muted{color:#6b7280;font-size:13px}
   ul,ol{padding-left:18px;margin:6px 0}
@@ -109,14 +110,15 @@ async function refresh(){
   const st = s.data;
   db.settings = { defaultMaxPlayers:st.default_max_players, defaultMaxGuests:st.default_max_guests,
     defaultTime:st.default_time, venues:st.venues||[], guestFee:st.fee, payNowNumber:st.paynow_number,
-    payNowName:st.paynow_name, payNowQr:st.paynow_qr };
+    payNowName:st.paynow_name, payNowQr:st.paynow_qr, defaultMaxWalkins:st.default_max_walkins ?? 2 };
   db.members = m.data.map(mapMember);
   if (!db.members.some(x=>x.id===me.id)) db.members.push(me);
   db.games = g.data.map(x=>({ id:x.id, date:x.date, time:x.time, venue:x.venue, maxPlayers:x.max_players,
-    maxGuests:x.max_guests, guestCheckin:x.guest_checkin, specialEvent:x.special_event, checkins:[], paid:{}, payReq:{} }));
+    maxGuests:x.max_guests, maxWalkins:x.max_walkins, guestCheckin:x.guest_checkin, specialEvent:x.special_event,
+    checkins:[], paid:{}, payReq:{}, walkin:{} }));
   const byId = Object.fromEntries(db.games.map(x=>[x.id,x]));
   c.data.forEach(r=>{ const gm=byId[r.game_id]; if(!gm) return;
-    gm.checkins.push(r.member_id); gm.paid[r.member_id]=r.paid; gm.payReq[r.member_id]=r.pay_required; });
+    gm.checkins.push(r.member_id); gm.paid[r.member_id]=r.paid; gm.payReq[r.member_id]=r.pay_required; gm.walkin[r.member_id]=!!r.walkin; });
 }
 
 /* ---------- date helpers ---------- */
@@ -138,11 +140,22 @@ function guestPgOpenDate(gameDate){
 const isGuestRole = r => r==='Guest-PG' || r==='Guest';
 function needsPay(g, mid){ return !!g.payReq[mid]; }
 function limits(g){
-  return { maxPlayers: g.maxPlayers ?? db.settings.defaultMaxPlayers, maxGuests: g.maxGuests ?? db.settings.defaultMaxGuests };
+  return { maxPlayers: g.maxPlayers ?? db.settings.defaultMaxPlayers, maxGuests: g.maxGuests ?? db.settings.defaultMaxGuests,
+           maxWalkins: g.maxWalkins ?? db.settings.defaultMaxWalkins };
 }
 function counts(g){
   const ms = g.checkins.map(id=>db.members.find(m=>m.id===id)).filter(Boolean);
-  return { total: g.checkins.length, guests: ms.filter(m=>isGuestRole(m.role)).length };
+  return { total: g.checkins.length, guests: ms.filter(m=>isGuestRole(m.role)).length,
+           walkins: g.checkins.filter(id=>g.walkin[id]).length };
+}
+/** Premium / Admin may choose walk-in instead of a normal check-in */
+function canWalkIn(member, g){
+  if (!['Admin','Premium'].includes(member.role)) return {ok:false, reason:''};
+  const base = canCheckIn(member, g);
+  if (!base.ok) return base;
+  const L=limits(g), C=counts(g);
+  if (C.walkins >= L.maxWalkins) return {ok:false, reason:'Walk-in slots full'};
+  return {ok:true};
 }
 function canCheckIn(member, g){
   if (g.checkins.includes(member.id)) return {ok:false, reason:'Already checked in'};
@@ -256,20 +269,27 @@ function gameCard(g, admin){
   const mine = g.checkins.includes(me.id);
   const chk = canCheckIn(me, g);
   const list = g.checkins.map(id=>db.members.find(m=>m.id===id)||{id,name:'(removed)',role:'Guest'})
-    .map(m=>`<li>${esc(m.name)}<span class="badge b-${m.role}">${m.role}</span>${m.friendOf?` <span class="muted">(friend of ${esc(m.friendOf)})</span>`:''}
+    .map(m=>`<li>${esc(m.name)}<span class="badge b-${m.role}">${m.role}</span>${g.walkin[m.id]?'<span class="badge b-Walk-in">Walk-in</span>':''}${m.friendOf?` <span class="muted">(friend of ${esc(m.friendOf)})</span>`:''}
       ${needsPay(g, m.id) ? (admin
         ? `<label style="margin-left:6px"><input type="checkbox" style="width:auto;margin:0" ${g.paid[m.id]?'checked':''} onchange="setPaid('${g.id}','${m.id}',this.checked)"> paid</label>`
         : `<span class="badge" style="background:${g.paid[m.id]?'#bbf7d0':'#fecaca'}">${g.paid[m.id]?'Paid':'Not paid'}</span>`) : ''}
       ${admin?` <a href="#" onclick="adminRemove('${g.id}','${m.id}');return false">remove</a>`:''}</li>`).join('');
   let h = `<div class="card"><h2>${fmt(parseDate(g.date))} · ${esc(g.time)}</h2>
     <div class="muted">${esc(g.venue||'')}${g.specialEvent?' · <b>Special event</b>':''}</div>
-    <p>Players: <b>${C.total}/${L.maxPlayers}</b> · Guests: <b>${C.guests}/${L.maxGuests}</b>
+    <p>Players: <b>${C.total}/${L.maxPlayers}</b> · Guests: <b>${C.guests}/${L.maxGuests}</b> · Walk-ins: <b>${C.walkins}/${L.maxWalkins}</b>
     ${g.guestCheckin?'':' · <span class="muted">Guest check-in off</span>'}</p>
     <p class="muted">Guest-PG check-in opens ${fmt(guestPgOpenDate(g.date))}</p>`;
   if (mine && needsPay(g, me.id)) h += paymentBox(g);
   if (mine) { if (parseDate(g.date) >= today()) h += `<button class="sec" onclick="checkOut('${g.id}')">Cancel my check-in</button>`; }
-  else h += `<button ${chk.ok?'':'disabled'} onclick="checkIn('${g.id}')">Check in</button>
-     ${chk.ok?'':`<span class="muted"> ${esc(chk.reason)}</span>`}`;
+  else {
+    h += `<button ${chk.ok?'':'disabled'} onclick="checkIn('${g.id}')">Check in</button>`;
+    if (['Admin','Premium'].includes(me.role)){
+      const wk = canWalkIn(me, g);
+      h += ` <button style="background:#db2777" ${wk.ok?'':'disabled'} onclick="checkIn('${g.id}',true)">Walk in</button>`;
+      if (chk.ok && !wk.ok) h += `<span class="muted"> ${esc(wk.reason)}</span>`;
+    }
+    if (!chk.ok) h += `<span class="muted"> ${esc(chk.reason)}</span>`;
+  }
   h += `<h3>Checked in</h3>${list?`<ol>${list}</ol>`:'<p class="muted">Nobody yet</p>'}`;
   if (admin && g.checkins.length) h += netReport(g);
   if (admin) h += `<details><summary>Admin settings for this game</summary>
@@ -277,6 +297,8 @@ function gameCard(g, admin){
       <input type="number" min="1" value="${g.maxPlayers??''}" onchange="setGame('${g.id}','maxPlayers',this.value)"></div>
     <div><label>Max guests (blank = default ${db.settings.defaultMaxGuests})</label>
       <input type="number" min="0" value="${g.maxGuests??''}" onchange="setGame('${g.id}','maxGuests',this.value)"></div></div>
+    <label>Max walk-ins (blank = default ${db.settings.defaultMaxWalkins})</label>
+      <input type="number" min="0" value="${g.maxWalkins??''}" onchange="setGame('${g.id}','maxWalkins',this.value)">
     <div class="chk"><input type="checkbox" ${g.guestCheckin?'checked':''} onchange="setGame('${g.id}','guestCheckin',this.checked)"> Guest check-in allowed</div>
     <div class="chk"><input type="checkbox" ${g.specialEvent?'checked':''} onchange="setGame('${g.id}','specialEvent',this.checked)"> Special event (plain Guests may also check in)</div>
     <div class="row"><select id="add-${g.id}">${db.members.filter(m=>!g.checkins.includes(m.id)).map(m=>`<option value="${m.id}">${esc(m.name)} (${m.role})</option>`).join('')}</select>
@@ -287,7 +309,7 @@ function gameCard(g, admin){
 
 /* ---------- net report (admin only) ---------- */
 function netGroups(g){
-  const ms = g.checkins.map(id=>db.members.find(m=>m.id===id)).filter(Boolean);
+  const ms = g.checkins.map(id=>{ const m=db.members.find(x=>x.id===id); return m && {...m, name: m.name + (g.walkin[id]?' (walk-in)':'')}; }).filter(Boolean);
   return { High: ms.filter(m=>m.netPref==='High'), Low: ms.filter(m=>m.netPref==='Low'), Either: ms.filter(m=>m.netPref!=='High'&&m.netPref!=='Low') };
 }
 function netReport(g){
@@ -326,12 +348,12 @@ function addGame(){
   act(()=>sb.from('games').insert({ date, time:document.getElementById('gt').value, venue:document.getElementById('gv').value.trim() }));
 }
 function setGame(id,field,val){
-  const col={maxPlayers:'max_players',maxGuests:'max_guests',guestCheckin:'guest_checkin',specialEvent:'special_event'}[field];
-  if (field==='maxPlayers'||field==='maxGuests') val = val===''?null:Math.max(0,parseInt(val,10));
+  const col={maxPlayers:'max_players',maxGuests:'max_guests',maxWalkins:'max_walkins',guestCheckin:'guest_checkin',specialEvent:'special_event'}[field];
+  if (field==='maxPlayers'||field==='maxGuests'||field==='maxWalkins') val = val===''?null:Math.max(0,parseInt(val,10));
   act(()=>sb.from('games').update({[col]:val}).eq('id',id));
 }
 function delGame(id){ if(confirm('Delete this game and its check-ins?')) act(()=>sb.from('games').delete().eq('id',id)); }
-function checkIn(id){ act(()=>sb.rpc('check_in',{p_game:id})); }
+function checkIn(id, walkin=false){ act(()=>sb.rpc('check_in',{p_game:id, p_walkin:walkin})); }
 function checkOut(id){ act(()=>sb.rpc('check_out',{p_game:id})); }
 function setPaid(gid,mid,val){ act(()=>sb.rpc('set_paid',{p_game:gid,p_member:mid,p_paid:val})); }
 function adminAdd(id){ const mid=document.getElementById('add-'+id).value; if(mid) act(()=>sb.rpc('admin_check_in',{p_game:id,p_member:mid})); }
@@ -345,8 +367,7 @@ function paymentsView(){
   db.games.forEach(g=>g.checkins.forEach(mid=>{
     const m=db.members.find(x=>x.id===mid);
     if(m && needsPay(g, mid)) rows.push({g,m,paid:!!g.paid[mid]});
-  }));
-  const shown=rows.filter(r=>payFilter==='all'||(payFilter==='paid')===r.paid);
+  }));  const shown=rows.filter(r=>payFilter==='all'||(payFilter==='paid')===r.paid);
   const nPaid=rows.filter(r=>r.paid).length, nUnpaid=rows.length-nPaid;
   const b=(v,k,l,set)=>`<button class="${v===k?'':'sec'}" onclick="${set}='${k}';render()">${l}</button>`;
   let h=`<div class="card"><h2>Payments</h2>
@@ -477,6 +498,7 @@ function settingsView(){
   return `<div class="card"><h2>Defaults</h2>
     <label>Default max players per game</label><input id="sp" type="number" min="1" value="${s.defaultMaxPlayers}">
     <label>Default max guests per game</label><input id="sg" type="number" min="0" value="${s.defaultMaxGuests}">
+    <label>Default max walk-ins per game (Premium members only)</label><input id="sw" type="number" min="0" value="${s.defaultMaxWalkins}">
     <label>Default game time</label><input id="st" type="time" value="${esc(s.defaultTime)}">
     <h3>Payment</h3>
     <label>Fee per game ($)</label><input id="sf" type="number" min="0" step="0.5" value="${esc(s.guestFee)}">
@@ -507,6 +529,7 @@ async function saveSettings(){
   const v=id=>document.getElementById(id).value.trim();
   const ok = await act(()=>saveSettingsRow({
     default_max_players: parseInt(v('sp'),10)||18, default_max_guests: parseInt(v('sg'),10)||0,
+    default_max_walkins: Math.max(0, parseInt(v('sw'),10)||0),
     default_time: v('st')||'19:00', fee: v('sf'), paynow_number: v('spn'), paynow_name: v('spm') }));
   if (ok) alert('Saved');
 }
