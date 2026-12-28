@@ -1,0 +1,522 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Volleyball Check-in</title>
+<link rel="manifest" href="manifest.json">
+<link rel="icon" href="icon.svg">
+<link rel="apple-touch-icon" href="icon.svg">
+<meta name="theme-color" content="#1d4ed8">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
+<style>
+  *{box-sizing:border-box}
+  body{margin:0;font-family:system-ui,-apple-system,Segoe UI,Arial,sans-serif;background:#f3f4f6;color:#111}
+  header{background:#1d4ed8;color:#fff;padding:12px 16px;display:flex;justify-content:space-between;align-items:center;position:sticky;top:0;z-index:5;gap:8px}
+  header h1{font-size:18px;margin:0}
+  main{max-width:720px;margin:0 auto;padding:12px}
+  .card{background:#fff;border-radius:12px;padding:14px;margin-bottom:12px;box-shadow:0 1px 3px rgba(0,0,0,.08)}
+  .tabs{display:flex;gap:6px;margin-bottom:12px;flex-wrap:wrap}
+  .tabs button{flex:1}
+  button{background:#1d4ed8;color:#fff;border:0;border-radius:8px;padding:9px 12px;font-size:14px;cursor:pointer}
+  button.sec{background:#e5e7eb;color:#111}
+  button.danger{background:#dc2626}
+  button:disabled{background:#9ca3af;cursor:not-allowed}
+  input,select{width:100%;padding:9px;border:1px solid #d1d5db;border-radius:8px;font-size:14px;margin:4px 0 10px}
+  label{font-size:13px;color:#374151}
+  .row{display:flex;gap:8px;align-items:center}
+  .row>*{flex:1}
+  .badge{display:inline-block;font-size:11px;padding:2px 8px;border-radius:99px;background:#e5e7eb;margin-left:6px}
+  .b-Admin{background:#fde68a}.b-Premium{background:#bbf7d0}.b-Guest-PG{background:#bfdbfe}.b-Guest{background:#e5e7eb}
+  .muted{color:#6b7280;font-size:13px}
+  ul,ol{padding-left:18px;margin:6px 0}
+  .chk{display:flex;align-items:center;gap:8px;margin-bottom:8px}
+  .chk input{width:auto;margin:0}
+  h2{font-size:16px;margin:0 0 8px}
+  h3{font-size:14px;margin:12px 0 6px}
+  #busy{position:fixed;bottom:12px;left:50%;transform:translateX(-50%);background:#111;color:#fff;padding:6px 14px;border-radius:99px;font-size:13px;display:none;z-index:60}
+</style>
+</head>
+<body>
+<header><h1>🏐 Volleyball Check-in</h1><span id="who"></span></header>
+<main id="app"><div class="card muted">Loading…</div></main>
+<div id="busy">Working…</div>
+
+<script>
+/* ======================================================
+   Settings for your Supabase project
+   ====================================================== */
+const SUPABASE_URL = 'https://yejzrfmoejcweqxxuyzr.supabase.co';
+const SUPABASE_KEY = 'sb_publishable_5TTPmBdtZDg5m2UdokOQGA_vpPHWxkV'; // publishable key: safe to be in the app
+const EMAIL_DOMAIN = 'example.com'; // must match admin-users function; phone number becomes <phone>@example.com behind the scenes
+
+const sb = supabase.createClient(SUPABASE_URL, SUPABASE_KEY);
+const ROLES = ['Admin','Premium','Guest-PG','Guest'];
+
+let db = { settings:{}, members:[], games:[] };
+let me = null;      // signed-in member
+let tab = 'games';
+
+function esc(s){ return String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])); }
+function busy(on){ document.getElementById('busy').style.display = on?'block':'none'; }
+/** run a server call, show errors, then reload data */
+async function act(fn, reload=true){
+  busy(true);
+  try{
+    const r = await fn();
+    if (r?.error) throw r.error;
+    if (reload) await refresh();
+    return true;
+  }catch(e){ alert(await errMsg(e)); return false; }
+  finally{ busy(false); render(); }
+}
+async function errMsg(e){
+  try{ if (e?.context?.json){ const j = await e.context.json(); if (j?.error) return j.error; } }catch(_){}
+  return e?.message || String(e);
+}
+async function adminCall(body){
+  const { data, error } = await sb.functions.invoke('admin-users', { body });
+  if (error) return { error };
+  if (data?.error) return { error: new Error(data.error) };
+  return {};
+}
+
+/* ---------- load data from Supabase ---------- */
+async function loadMe(){
+  const { data:{ session } } = await sb.auth.getSession();
+  if (!session){ me = null; return; }
+  const { data } = await sb.from('members').select('*').eq('id', session.user.id).maybeSingle();
+  me = data ? mapMember(data) : null;
+  if (!me){ await sb.auth.signOut(); alert('This login is not linked to a member. Ask an admin.'); }
+}
+function mapMember(r){
+  return { id:r.id, name:r.name, phone:r.phone||'', role:r.role, plate:r.plate||'', paynow:r.paynow||'',
+           friendOf:r.friend_of||'', payRequired:r.pay_required??false, pwDefault:r.pw_default??false };
+}
+async function refresh(){
+  await loadMe();
+  if (!me) return;
+  const admin = me.role==='Admin';
+  const [s, g, c, m] = await Promise.all([
+    sb.from('settings').select('*').eq('id',1).single(),
+    sb.from('games').select('*'),
+    sb.from('checkins').select('*').order('created_at'),
+    admin ? sb.from('members').select('*').order('name') : sb.from('member_names').select('*')
+  ]);
+  for (const r of [s,g,c,m]) if (r.error) throw r.error;
+  const st = s.data;
+  db.settings = { defaultMaxPlayers:st.default_max_players, defaultMaxGuests:st.default_max_guests,
+    defaultTime:st.default_time, venues:st.venues||[], guestFee:st.fee, payNowNumber:st.paynow_number,
+    payNowName:st.paynow_name, payNowQr:st.paynow_qr };
+  db.members = m.data.map(mapMember);
+  if (!db.members.some(x=>x.id===me.id)) db.members.push(me);
+  db.games = g.data.map(x=>({ id:x.id, date:x.date, time:x.time, venue:x.venue, maxPlayers:x.max_players,
+    maxGuests:x.max_guests, guestCheckin:x.guest_checkin, specialEvent:x.special_event, checkins:[], paid:{}, payReq:{} }));
+  const byId = Object.fromEntries(db.games.map(x=>[x.id,x]));
+  c.data.forEach(r=>{ const gm=byId[r.game_id]; if(!gm) return;
+    gm.checkins.push(r.member_id); gm.paid[r.member_id]=r.paid; gm.payReq[r.member_id]=r.pay_required; });
+}
+
+/* ---------- date helpers ---------- */
+function parseDate(s){ const [y,m,d]=s.split('-').map(Number); return new Date(y,m-1,d); }
+function today(){ const n=new Date(); return new Date(n.getFullYear(),n.getMonth(),n.getDate()); }
+function fmt(d){ return d.toLocaleDateString(undefined,{weekday:'short',day:'numeric',month:'short',year:'numeric'}); }
+function gameWeekStart(gameDate){
+  const d = parseDate(gameDate), dow = (d.getDay()+6)%7;
+  const monday = new Date(d); monday.setDate(d.getDate()-dow); return monday;
+}
+/** Guest check-in opens on Tuesday of the game week (Monday if the game is on Monday) */
+function guestPgOpenDate(gameDate){
+  const monday = gameWeekStart(gameDate);
+  const tue = new Date(monday); tue.setDate(monday.getDate()+1);
+  return tue > parseDate(gameDate) ? monday : tue;
+}
+
+/* ---------- rules (shown in the app; the server enforces them too) ---------- */
+const isGuestRole = r => r==='Guest-PG' || r==='Guest';
+function needsPay(g, mid){ return !!g.payReq[mid]; }
+function limits(g){
+  return { maxPlayers: g.maxPlayers ?? db.settings.defaultMaxPlayers, maxGuests: g.maxGuests ?? db.settings.defaultMaxGuests };
+}
+function counts(g){
+  const ms = g.checkins.map(id=>db.members.find(m=>m.id===id)).filter(Boolean);
+  return { total: g.checkins.length, guests: ms.filter(m=>isGuestRole(m.role)).length };
+}
+function canCheckIn(member, g){
+  if (g.checkins.includes(member.id)) return {ok:false, reason:'Already checked in'};
+  const t = today();
+  if (t > parseDate(g.date)) return {ok:false, reason:'Game date has passed'};
+  const L = limits(g), C = counts(g);
+  if (C.total >= L.maxPlayers) return {ok:false, reason:'Game is full'};
+  if (member.role==='Admin' || member.role==='Premium') return {ok:true};
+  if (member.role==='Guest' && !g.specialEvent) return {ok:false, reason:'Guests can view only'};
+  if (!g.guestCheckin) return {ok:false, reason:'Guest check-in disabled for this game'};
+  if (member.role==='Guest-PG' && t < guestPgOpenDate(g.date)) return {ok:false, reason:'Opens '+fmt(guestPgOpenDate(g.date))};
+  if (C.guests >= L.maxGuests) return {ok:false, reason:'Guest slots full'};
+  return {ok:true};
+}
+
+/* ---------- views ---------- */
+function render(){
+  const app = document.getElementById('app');
+  document.getElementById('who').innerHTML = me
+    ? `<span>${esc(me.name)}<span class="badge b-${me.role}">${me.role}</span></span> <button class="sec" onclick="logout()">Logout</button>` : '';
+  if (!me){ app.innerHTML = loginView(); return; }
+  const admin = me.role==='Admin';
+  if (!admin && !['games','password'].includes(tab)) tab='games';
+  const t=(k,l)=>`<button class="${tab===k?'':'sec'}" onclick="go('${k}')">${l}</button>`;
+  app.innerHTML = `<div class="tabs">${t('games','Games')}${admin?t('members','Members')+t('payments','Payments')+t('settings','Settings'):''}${t('password','Password')}</div>`
+    + (me.pwDefault && tab!=='password' ? `<div class="card" style="background:#fef3c7">⚠️ You are using the default password. <a href="#" onclick="go('password');return false">Change it now</a></div>` : '')
+    + (tab==='games' ? gamesView(admin) : tab==='members' ? membersView() : tab==='password' ? passwordCard()
+       : tab==='payments' ? paymentsView() : settingsView());
+}
+function go(t){ tab=t; render(); }
+
+function loginView(){
+  return `<div class="card"><h2>Sign in</h2>
+    <label>Username (phone number)</label><input id="lp" type="tel" placeholder="e.g. 91234567">
+    <label>Password</label><input id="lpw" type="password" onkeydown="if(event.key==='Enter')login()">
+    <button onclick="login()">Sign in</button>
+    <p class="muted">New members: your first password is your phone number. Please change it after signing in.</p></div>`;
+}
+async function login(){
+  const phone = document.getElementById('lp').value.replace(/[^\d+]/g,'');
+  const pw = document.getElementById('lpw').value;
+  if (!phone || !pw) return alert('Enter your phone number and password');
+  busy(true);
+  const { error } = await sb.auth.signInWithPassword({ email: phone+'@'+EMAIL_DOMAIN, password: pw });
+  if (error){ busy(false); return alert('Wrong username or password.'); }
+  try{ await refresh(); }catch(e){ alert(await errMsg(e)); }
+  busy(false); tab='games'; render();
+}
+async function logout(){ await sb.auth.signOut(); me=null; tab='games'; render(); }
+
+function passwordCard(){
+  return `<div class="card"><h2>Change password</h2>
+    ${me.pwDefault?'<p style="color:#b45309">⚠️ You are still using the default password (your phone number). Please change it.</p>':''}
+    <label>Current password</label><input id="pw0" type="password">
+    <label>New password (min 6 characters)</label><input id="pw1" type="password">
+    <label>Repeat new password</label><input id="pw2" type="password">
+    <div class="row"><button onclick="changePw()">Change password</button>
+    <button class="sec" onclick="go('games')">Back</button></div></div>`;
+}
+async function changePw(){
+  const v=id=>document.getElementById(id).value;
+  if (v('pw1').length<6) return alert('New password must be at least 6 characters');
+  if (v('pw1')!==v('pw2')) return alert('New passwords do not match');
+  if (v('pw1')===me.phone) return alert('Please choose something other than your phone number');
+  busy(true);
+  const chk = await sb.auth.signInWithPassword({ email: me.phone+'@'+EMAIL_DOMAIN, password: v('pw0') });
+  busy(false);
+  if (chk.error) return alert('Current password is wrong');
+  const ok = await act(async()=>{
+    const r = await sb.auth.updateUser({ password: v('pw1') });
+    if (r.error) return r;
+    return sb.rpc('password_changed');
+  });
+  if (ok){ alert('Password changed'); go('games'); }
+}
+function resetPw(id){
+  const m=db.members.find(x=>x.id===id);
+  if(!confirm('Reset password for '+m.name+' to their phone number?')) return;
+  act(()=>adminCall({action:'reset_password', id}));
+}
+
+function gamesView(admin){
+  const games = [...db.games].sort((a,b)=>a.date.localeCompare(b.date));
+  const upcoming = games.filter(g=>parseDate(g.date)>=today());
+  const past = games.filter(g=>parseDate(g.date)<today());
+  let h = `<div style="text-align:right;margin-bottom:8px"><button class="sec" onclick="act(()=>{})">↻ Refresh</button></div>`;
+  if (admin) h += `<div class="card"><h2>Add game date</h2>
+    <div class="row"><div><label>Date</label><input id="gd" type="date"></div>
+    <div><label>Time</label><input id="gt" type="time" value="${esc(db.settings.defaultTime)}"></div></div>
+    <label>Venue</label>${db.settings.venues.length
+      ? `<select id="gv">${db.settings.venues.map(v=>`<option>${esc(v)}</option>`).join('')}</select>`
+      : `<input id="gv" placeholder="Add venues in Settings to pick from a list">`}
+    <button onclick="addGame()">Add game</button></div>`;
+  if (!upcoming.length) h += `<div class="card muted">No upcoming games${isGuestRole(me.role)?' this week. Games appear here from the Monday of the game week.':'.'}</div>`;
+  upcoming.forEach(g=> h += gameCard(g, admin));
+  if (past.length) h += `<h3>Past games</h3>` + past.reverse().slice(0, admin?10:20).map(g=>gameCard(g,admin)).join('');
+  return h;
+}
+
+function gameCard(g, admin){
+  const L=limits(g), C=counts(g);
+  const mine = g.checkins.includes(me.id);
+  const chk = canCheckIn(me, g);
+  const list = g.checkins.map(id=>db.members.find(m=>m.id===id)||{id,name:'(removed)',role:'Guest'})
+    .map(m=>`<li>${esc(m.name)}<span class="badge b-${m.role}">${m.role}</span>${m.friendOf?` <span class="muted">(friend of ${esc(m.friendOf)})</span>`:''}
+      ${needsPay(g, m.id) ? (admin
+        ? `<label style="margin-left:6px"><input type="checkbox" style="width:auto;margin:0" ${g.paid[m.id]?'checked':''} onchange="setPaid('${g.id}','${m.id}',this.checked)"> paid</label>`
+        : `<span class="badge" style="background:${g.paid[m.id]?'#bbf7d0':'#fecaca'}">${g.paid[m.id]?'Paid':'Not paid'}</span>`) : ''}
+      ${admin?` <a href="#" onclick="adminRemove('${g.id}','${m.id}');return false">remove</a>`:''}</li>`).join('');
+  let h = `<div class="card"><h2>${fmt(parseDate(g.date))} · ${esc(g.time)}</h2>
+    <div class="muted">${esc(g.venue||'')}${g.specialEvent?' · <b>Special event</b>':''}</div>
+    <p>Players: <b>${C.total}/${L.maxPlayers}</b> · Guests: <b>${C.guests}/${L.maxGuests}</b>
+    ${g.guestCheckin?'':' · <span class="muted">Guest check-in off</span>'}</p>
+    <p class="muted">Guest-PG check-in opens ${fmt(guestPgOpenDate(g.date))}</p>`;
+  if (mine && needsPay(g, me.id)) h += paymentBox(g);
+  if (mine) { if (parseDate(g.date) >= today()) h += `<button class="sec" onclick="checkOut('${g.id}')">Cancel my check-in</button>`; }
+  else h += `<button ${chk.ok?'':'disabled'} onclick="checkIn('${g.id}')">Check in</button>
+     ${chk.ok?'':`<span class="muted"> ${esc(chk.reason)}</span>`}`;
+  h += `<h3>Checked in</h3>${list?`<ol>${list}</ol>`:'<p class="muted">Nobody yet</p>'}`;
+  if (admin) h += `<details><summary>Admin settings for this game</summary>
+    <div class="row"><div><label>Max players (blank = default ${db.settings.defaultMaxPlayers})</label>
+      <input type="number" min="1" value="${g.maxPlayers??''}" onchange="setGame('${g.id}','maxPlayers',this.value)"></div>
+    <div><label>Max guests (blank = default ${db.settings.defaultMaxGuests})</label>
+      <input type="number" min="0" value="${g.maxGuests??''}" onchange="setGame('${g.id}','maxGuests',this.value)"></div></div>
+    <div class="chk"><input type="checkbox" ${g.guestCheckin?'checked':''} onchange="setGame('${g.id}','guestCheckin',this.checked)"> Guest check-in allowed</div>
+    <div class="chk"><input type="checkbox" ${g.specialEvent?'checked':''} onchange="setGame('${g.id}','specialEvent',this.checked)"> Special event (plain Guests may also check in)</div>
+    <div class="row"><select id="add-${g.id}">${db.members.filter(m=>!g.checkins.includes(m.id)).map(m=>`<option value="${m.id}">${esc(m.name)} (${m.role})</option>`).join('')}</select>
+      <button class="sec" onclick="adminAdd('${g.id}')">Check in member</button></div>
+    <button class="danger" onclick="delGame('${g.id}')">Delete game</button></details>`;
+  return h + `</div>`;
+}
+
+function paymentBox(g){
+  const s=db.settings, paid=!!g.paid[me.id];
+  return `<div style="border:1px solid ${paid?'#86efac':'#fca5a5'};background:${paid?'#f0fdf4':'#fef2f2'};border-radius:8px;padding:10px;margin:8px 0">
+    <b>Payment${s.guestFee?': $'+esc(s.guestFee):''}</b>
+    ${s.payNowNumber?`<div>PayNow to <b>${esc(s.payNowNumber)}</b>${s.payNowName?' ('+esc(s.payNowName)+')':''}
+      <button class="sec" style="padding:4px 8px" onclick="copyText(db.settings.payNowNumber)">Copy number</button></div>
+      <div class="muted">Reference: ${esc(me.name)} ${esc(g.date)}</div>`:(s.payNowQr?'':'<div class="muted">Ask the admin for payment details.</div>')}
+    ${s.payNowQr?`<div style="margin-top:8px"><img src="${s.payNowQr}" alt="PayNow QR" onclick="showQr()" style="width:140px;cursor:pointer;border:1px solid #e5e7eb;border-radius:8px;background:#fff">
+      <div class="muted">Tap the QR code to enlarge or save it, then scan it in your banking app.</div></div>`:''}
+    <div class="chk" style="margin-top:8px"><input type="checkbox" ${paid?'checked':''} onchange="setPaid('${g.id}','${me.id}',this.checked)"> I have made payment</div>
+  </div>`;
+}
+
+/* ---------- game actions ---------- */
+function addGame(){
+  const date=document.getElementById('gd').value;
+  if (!date) return alert('Please pick a date');
+  act(()=>sb.from('games').insert({ date, time:document.getElementById('gt').value, venue:document.getElementById('gv').value.trim() }));
+}
+function setGame(id,field,val){
+  const col={maxPlayers:'max_players',maxGuests:'max_guests',guestCheckin:'guest_checkin',specialEvent:'special_event'}[field];
+  if (field==='maxPlayers'||field==='maxGuests') val = val===''?null:Math.max(0,parseInt(val,10));
+  act(()=>sb.from('games').update({[col]:val}).eq('id',id));
+}
+function delGame(id){ if(confirm('Delete this game and its check-ins?')) act(()=>sb.from('games').delete().eq('id',id)); }
+function checkIn(id){ act(()=>sb.rpc('check_in',{p_game:id})); }
+function checkOut(id){ act(()=>sb.rpc('check_out',{p_game:id})); }
+function setPaid(gid,mid,val){ act(()=>sb.rpc('set_paid',{p_game:gid,p_member:mid,p_paid:val})); }
+function adminAdd(id){ const mid=document.getElementById('add-'+id).value; if(mid) act(()=>sb.rpc('admin_check_in',{p_game:id,p_member:mid})); }
+function adminRemove(gid,mid){ if(confirm('Remove this check-in?')) act(()=>sb.from('checkins').delete().eq('game_id',gid).eq('member_id',mid)); }
+
+/* ---------- payments overview (admin only) ---------- */
+let payFilter='unpaid', payView='member';
+function paymentsView(){
+  const fee=parseFloat(db.settings.guestFee)||0, money=n=>'$'+n.toFixed(2);
+  const rows=[];
+  db.games.forEach(g=>g.checkins.forEach(mid=>{
+    const m=db.members.find(x=>x.id===mid);
+    if(m && needsPay(g, mid)) rows.push({g,m,paid:!!g.paid[mid]});
+  }));
+  const shown=rows.filter(r=>payFilter==='all'||(payFilter==='paid')===r.paid);
+  const nPaid=rows.filter(r=>r.paid).length, nUnpaid=rows.length-nPaid;
+  const b=(v,k,l,set)=>`<button class="${v===k?'':'sec'}" onclick="${set}='${k}';render()">${l}</button>`;
+  let h=`<div class="card"><h2>Payments</h2>
+    <p>Check-ins needing payment: <b>${rows.length}</b> · Paid: <b style="color:#15803d">${nPaid}</b> · Not paid: <b style="color:#dc2626">${nUnpaid}</b>
+    ${fee?` · Outstanding: <b>${money(nUnpaid*fee)}</b>`:''}</p>
+    <div class="tabs">${b(payFilter,'unpaid','Not paid','payFilter')}${b(payFilter,'paid','Paid','payFilter')}${b(payFilter,'all','All','payFilter')}</div>
+    <div class="tabs">${b(payView,'member','By member','payView')}${b(payView,'game','By game','payView')}</div></div>`;
+  if(!shown.length) return h+`<div class="card muted">Nothing to show.</div>`;
+  const line=(r,label)=>`<div class="row" style="margin-bottom:6px;border-bottom:1px solid #f3f4f6;padding-bottom:6px">
+    <div>${label}</div>
+    <span class="badge" style="flex:0;white-space:nowrap;background:${r.paid?'#bbf7d0':'#fecaca'}">${r.paid?'Paid':'Not paid'}</span>
+    <label style="flex:0;white-space:nowrap"><input type="checkbox" style="width:auto;margin:0" ${r.paid?'checked':''} onchange="setPaid('${r.g.id}','${r.m.id}',this.checked)"> paid</label></div>`;
+  if(payView==='member'){
+    const by={}; shown.forEach(r=>(by[r.m.id]??=[]).push(r));
+    Object.values(by).sort((a,b)=>a[0].m.name.localeCompare(b[0].m.name)).forEach(list=>{
+      const m=list[0].m, unpaid=list.filter(r=>!r.paid).length;
+      h+=`<div class="card"><h2>${esc(m.name)}<span class="badge b-${m.role}">${m.role}</span></h2>
+        <div class="muted">${esc(m.phone)}${m.paynow?' · PayNow: '+esc(m.paynow):''}${m.friendOf?' · friend of '+esc(m.friendOf):''}
+        ${unpaid?` · <b style="color:#dc2626">${unpaid} unpaid${fee?' ('+money(unpaid*fee)+')':''}</b>`:''}</div>
+        ${list.sort((a,b)=>b.g.date.localeCompare(a.g.date)).map(r=>line(r,fmt(parseDate(r.g.date))+(r.g.venue?' · '+esc(r.g.venue):''))).join('')}</div>`;
+    });
+  } else {
+    const by={}; shown.forEach(r=>(by[r.g.id]??=[]).push(r));
+    Object.values(by).sort((a,b)=>b[0].g.date.localeCompare(a[0].g.date)).forEach(list=>{
+      const g=list[0].g;
+      h+=`<div class="card"><h2>${fmt(parseDate(g.date))} · ${esc(g.time)}</h2><div class="muted">${esc(g.venue||'')}</div>
+        ${list.map(r=>line(r,esc(r.m.name)+`<span class="badge b-${r.m.role}">${r.m.role}</span>`+(r.m.paynow?` <span class="muted">PayNow: ${esc(r.m.paynow)}</span>`:''))).join('')}</div>`;
+    });
+  }
+  return h;
+}
+
+/* ---------- members (admin only) ---------- */
+let editing=null;
+function membersView(){
+  const m = editing ? db.members.find(x=>x.id===editing) : {};
+  let h = `<div class="card"><h2>${editing?'Edit member':'Add member'}</h2>
+    <label>Display name *</label><input id="mn" value="${esc(m.name)}">
+    <label>Phone number * (username; also the first password for new members)</label><input id="mp" type="tel" value="${esc(m.phone)}">
+    <label>Role</label><select id="mr">${ROLES.map(r=>`<option ${m.role===r?'selected':''}>${r}</option>`).join('')}</select>
+    <label>Car plate</label><input id="mc" value="${esc(m.plate)}">
+    <label>PayNow name</label><input id="mpn" value="${esc(m.paynow)}">
+    <label>Friend of (for guests)</label><input id="mf" value="${esc(m.friendOf)}">
+    <div class="chk"><input id="mpr" type="checkbox" ${(editing ? m.payRequired : true)?'checked':''}> Payment required for each game</div>
+    <p class="muted" style="margin-top:-4px">Changing this affects upcoming games only. Past games keep their payment status.</p>
+    <div class="row"><button onclick="saveMember()">${editing?'Save':'Add member'}</button>
+    ${editing?`<button class="sec" onclick="editing=null;render()">Cancel</button>`:''}</div></div>`;
+  h += `<div class="card"><h2>Share app link</h2>
+    <p class="muted" style="word-break:break-all">${esc(appLink())}</p>
+    <div class="row"><button onclick="shareInvite()">Share link</button>
+    <button class="sec" onclick="copyText(appLink())">Copy link</button></div>
+    <p class="muted">Use <b>Invite</b> next to a member to also send their username and first password.</p></div>`;
+  h += `<div class="card"><h2>Members (${db.members.length})</h2>`;
+  ROLES.forEach(r=>{
+    const list=db.members.filter(x=>x.role===r);
+    if(!list.length) return;
+    h+=`<h3>${r}</h3>`+list.map(x=>`<div class="row" style="margin-bottom:6px;flex-wrap:wrap">
+      <div style="min-width:180px"><b>${esc(x.name)}</b> <span class="muted">${esc(x.phone)}${x.plate?' · 🚗 '+esc(x.plate):''}${x.paynow?' · PayNow: '+esc(x.paynow):''}${x.friendOf?' · friend of '+esc(x.friendOf):''}</span></div>
+      ${x.pwDefault?'<span class="badge" style="flex:0">default pw</span>':''}
+      ${x.payRequired?'':'<span class="badge" style="flex:0;white-space:nowrap;background:#ddd6fe">no payment</span>'}
+      <button class="sec" style="flex:0" onclick="shareInvite('${x.id}')">Invite</button>
+      <button class="sec" style="flex:0" onclick="editing='${x.id}';render()">Edit</button>
+      <button class="sec" style="flex:0;white-space:nowrap" onclick="resetPw('${x.id}')">Reset pw</button>
+      <button class="danger" style="flex:0" onclick="delMember('${x.id}')">Remove</button></div>`).join('');
+  });
+  return h+`</div>`;
+}
+async function saveMember(){
+  const v=id=>document.getElementById(id).value.trim();
+  const data={name:v('mn'),phone:v('mp').replace(/[^\d+]/g,''),role:v('mr'),plate:v('mc'),paynow:v('mpn'),friend_of:v('mf'),
+    pay_required:document.getElementById('mpr').checked};
+  if(!data.name||!data.phone) return alert('Display name and phone number are required');
+  const ok = await act(()=>adminCall(editing ? {action:'update', id:editing, ...data} : {action:'create', ...data}));
+  if (ok){ editing=null; render(); }
+}
+function delMember(id){
+  const m=db.members.find(x=>x.id===id);
+  if(!confirm('Remove '+m.name+'? This also deletes their login and check-ins.')) return;
+  act(()=>adminCall({action:'delete', id}));
+}
+
+/* ---------- sharing / invites ---------- */
+function appLink(){ return location.href.split('#')[0].split('?')[0].replace(/index\.html$/,''); }
+function inviteText(m){
+  let t = `🏐 Join our volleyball check-in app:\n${appLink()}\n\nOpen the link on your phone and choose "Add to Home Screen" (iPhone: Share button in Safari; Android: "Install app" in Chrome).`;
+  if (m) t = `Hi ${m.name}! ` + t + `\n\nUsername: ${m.phone}` + (m.pwDefault ? `\nFirst password: your phone number (please change it after signing in)` : '');
+  return t;
+}
+function shareInvite(id){
+  const m = id ? db.members.find(x=>x.id===id) : null;
+  const text = inviteText(m);
+  let waNum = m ? m.phone.replace(/\D/g,'') : '';
+  if (waNum.length===8) waNum = '65'+waNum;   // assume Singapore number if no country code
+  const wa = 'https://wa.me/' + waNum + '?text=' + encodeURIComponent(text);
+  const w = document.createElement('div');
+  w.style.cssText='position:fixed;inset:0;background:rgba(0,0,0,.6);display:flex;align-items:center;justify-content:center;z-index:50;padding:16px';
+  w.innerHTML = `<div class="card" style="max-width:420px;width:100%">
+    <h2>${m ? 'Invite '+esc(m.name) : 'Share app link'}</h2>
+    <textarea style="width:100%;height:170px;font:inherit;font-size:13px;padding:8px;border:1px solid #d1d5db;border-radius:8px">${esc(text)}</textarea>
+    <div style="display:grid;gap:6px;margin-top:8px">
+      ${navigator.share ? '<button id="sh-native">Share…</button>' : ''}
+      <a href="${wa}" target="_blank" rel="noopener"><button style="width:100%;background:#16a34a">Send via WhatsApp</button></a>
+      ${m ? `<a href="sms:${esc(m.phone)}?&body=${encodeURIComponent(text)}"><button class="sec" style="width:100%">Send via SMS</button></a>` : ''}
+      <button class="sec" id="sh-copy">Copy message</button>
+      <button class="sec" id="sh-close">Close</button></div></div>`;
+  const msg = () => w.querySelector('textarea').value;
+  w.querySelector('#sh-native')?.addEventListener('click', ()=>navigator.share({title:'Volleyball Check-in', text:msg()}).catch(()=>{}));
+  w.querySelector('#sh-copy').onclick = ()=>copyText(msg());
+  w.querySelector('#sh-close').onclick = ()=>w.remove();
+  w.onclick = e=>{ if(e.target===w) w.remove(); };
+  document.body.appendChild(w);
+}
+function copyText(t){
+  (navigator.clipboard?.writeText(t)||Promise.reject()).then(()=>alert('Copied'),()=>prompt('Copy this:',t));
+}
+
+/* ---------- settings (admin only) ---------- */
+function settingsView(){
+  const s=db.settings;
+  return `<div class="card"><h2>Defaults</h2>
+    <label>Default max players per game</label><input id="sp" type="number" min="1" value="${s.defaultMaxPlayers}">
+    <label>Default max guests per game</label><input id="sg" type="number" min="0" value="${s.defaultMaxGuests}">
+    <label>Default game time</label><input id="st" type="time" value="${esc(s.defaultTime)}">
+    <h3>Payment</h3>
+    <label>Fee per game ($)</label><input id="sf" type="number" min="0" step="0.5" value="${esc(s.guestFee)}">
+    <label>PayNow mobile number / UEN</label><input id="spn" value="${esc(s.payNowNumber)}">
+    <label>PayNow name (shown to members)</label><input id="spm" value="${esc(s.payNowName)}">
+    <button onclick="saveSettings()">Save</button>
+    <p class="muted">Each game can override the limits in its admin settings.</p></div>
+    <div class="card"><h2>PayNow QR code</h2>
+    ${s.payNowQr?`<div><img src="${s.payNowQr}" alt="PayNow QR" style="max-width:180px;border:1px solid #e5e7eb;border-radius:8px"></div>
+      <button class="danger" style="margin:6px 0 10px" onclick="removeQr()">Remove QR code</button>`:'<p class="muted">No QR code yet.</p>'}
+    <label>Upload image (e.g. screenshot from your banking app)</label>
+    <input id="sqr" type="file" accept="image/*" onchange="uploadQr(this.files[0])"></div>
+    <div class="card"><h2>Venues</h2>
+    ${s.venues.length ? s.venues.map((v,i)=>`<div class="row" style="margin-bottom:6px">
+      <div>${esc(v)}</div><button class="danger" style="flex:0" onclick="delVenue(${i})">Remove</button></div>`).join('')
+      : '<p class="muted">No venues yet.</p>'}
+    <div class="row"><input id="nv" placeholder="New venue name" onkeydown="if(event.key==='Enter')addVenue()">
+    <button style="flex:0;white-space:nowrap" onclick="addVenue()">Add venue</button></div></div>
+    <div class="card"><h2>Rules</h2><ul class="muted">
+    <li><b>Admin / Premium</b>: check in any day up to the game date.</li>
+    <li><b>Guest-PG</b>: from Tuesday of the game week.</li>
+    <li><b>Guest</b>: view only, unless the game is a special event.</li>
+    <li>Guests only see games in the game week, plus past games they have not paid for.</li>
+    <li>Guest-PG and Guest count toward the guest limit.</li></ul></div>`;
+}
+const saveSettingsRow = row => sb.from('settings').update(row).eq('id',1);
+async function saveSettings(){
+  const v=id=>document.getElementById(id).value.trim();
+  const ok = await act(()=>saveSettingsRow({
+    default_max_players: parseInt(v('sp'),10)||18, default_max_guests: parseInt(v('sg'),10)||0,
+    default_time: v('st')||'19:00', fee: v('sf'), paynow_number: v('spn'), paynow_name: v('spm') }));
+  if (ok) alert('Saved');
+}
+function addVenue(){
+  const v=document.getElementById('nv').value.trim();
+  if(!v) return;
+  if(db.settings.venues.includes(v)) return alert('Venue already exists');
+  act(()=>saveSettingsRow({ venues:[...db.settings.venues, v] }));
+}
+function delVenue(i){
+  if(!confirm('Remove venue "'+db.settings.venues[i]+'"? Existing games keep their venue.')) return;
+  act(()=>saveSettingsRow({ venues:db.settings.venues.filter((_,j)=>j!==i) }));
+}
+function uploadQr(file){
+  if(!file) return;
+  if(!file.type.startsWith('image/')) return alert('Please choose an image file');
+  const img=new Image(), url=URL.createObjectURL(file);
+  img.onload=()=>{
+    const s=Math.min(1,600/Math.max(img.width,img.height));
+    const c=document.createElement('canvas'); c.width=Math.round(img.width*s); c.height=Math.round(img.height*s);
+    const ctx=c.getContext('2d'); ctx.fillStyle='#fff'; ctx.fillRect(0,0,c.width,c.height); ctx.drawImage(img,0,0,c.width,c.height);
+    URL.revokeObjectURL(url);
+    act(()=>saveSettingsRow({ paynow_qr: c.toDataURL('image/png') }));
+  };
+  img.onerror=()=>alert('Could not read that image');
+  img.src=url;
+}
+function removeQr(){ if(confirm('Remove the PayNow QR code?')) act(()=>saveSettingsRow({ paynow_qr:null })); }
+function showQr(){
+  const w=document.createElement('div');
+  w.style.cssText='position:fixed;inset:0;background:rgba(0,0,0,.8);display:flex;flex-direction:column;align-items:center;justify-content:center;z-index:50;padding:16px';
+  w.innerHTML=`<img src="${db.settings.payNowQr}" style="max-width:92vw;max-height:70vh;background:#fff;border-radius:12px;padding:8px">
+    <div class="row" style="margin-top:12px;gap:8px"><a href="${db.settings.payNowQr}" download="paynow-qr.png"><button>Save image</button></a>
+    <button class="sec">Close</button></div>`;
+  w.querySelector('button.sec').onclick=()=>w.remove();
+  w.onclick=e=>{ if(e.target===w) w.remove(); };
+  document.body.appendChild(w);
+}
+
+/* ---------- start ---------- */
+(async()=>{
+  try{ await refresh(); }catch(e){ alert('Could not load data: '+await errMsg(e)); }
+  render();
+})();
+// reload when the app comes back to the foreground
+document.addEventListener('visibilitychange', ()=>{
+  const typing = ['INPUT','SELECT','TEXTAREA'].includes(document.activeElement?.tagName);
+  if(!document.hidden && me && !typing) act(()=>{});
+});
+if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js');
+</script>
+</body>
+</html>

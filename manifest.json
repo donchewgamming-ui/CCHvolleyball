@@ -1,0 +1,11 @@
+{
+  "name": "Volleyball Check-in",
+  "short_name": "VB Check-in",
+  "start_url": "./index.html",
+  "display": "standalone",
+  "background_color": "#ffffff",
+  "theme_color": "#1d4ed8",
+  "icons": [
+    { "src": "icon.svg", "sizes": "any", "type": "image/svg+xml", "purpose": "any" }
+  ]
+}
